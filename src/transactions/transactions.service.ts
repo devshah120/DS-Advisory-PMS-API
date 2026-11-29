@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { assertLedgerWritesAllowed } from '../corporate-actions/demerger-lock';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
@@ -68,6 +68,105 @@ export class TransactionsService {
       },
     });
     return serialize(tx);
+  }
+
+  /**
+   * Books shares that arrived without a purchase (a bonus issue, an allotment
+   * credited to the demat) as a BONUS row: a positive share delta, zero cost,
+   * no cash.
+   *
+   * BONUS is the one non-cash type that every engine reads the same way.
+   * Reconstruction and ledger-replay add it as a share delta that leaves the
+   * cost basis whole, and FIFO opens a zero-cost lot dated the day it arrived.
+   * TRANSFER and CORPORATE_ACTION look like better names, but reconstruction
+   * treats both as inert. An "adjustment" written as either would change no
+   * figure anywhere, and a reconciliation re-run would still show the gap.
+   *
+   * The stored Holding moves through syncHoldings() by exactly the delta, as a
+   * Transactions-page edit does. A symbol the book has never held gets an
+   * empty Holding row first so there is something to move. If the ledger
+   * write then fails, that row is removed again.
+   */
+  async createShareAdjustment(
+    input: {
+      clientId: string;
+      ticker: string;
+      quantity: number;
+      date: Date;
+      description?: string;
+      reference?: string;
+      /** Classification for a Holding row this creates; ignored when one exists. */
+      profile?: {
+        company?: string;
+        sector?: string;
+        industry?: string;
+        country?: string;
+        exchange?: string;
+        currentPrice?: number;
+      };
+    },
+    actor: Actor,
+  ) {
+    const { clientId, ticker, quantity, date } = input;
+    await this.assertOwnsClient(clientId, actor);
+    if (!(quantity > 0)) {
+      throw new BadRequestException('A share adjustment must add shares; book a SELL to remove them');
+    }
+    await assertLedgerWritesAllowed(this.prisma, [{ ticker, type: 'BONUS', date }]);
+
+    const existing = await this.prisma.holding.findUnique({
+      where: { clientId_ticker: { clientId, ticker } },
+      select: { id: true },
+    });
+    let createdId: string | null = null;
+    if (!existing) {
+      const p = input.profile ?? {};
+      const created = await this.prisma.holding.create({
+        data: {
+          clientId,
+          ticker,
+          company: p.company?.trim() || ticker,
+          sector: p.sector?.trim() || 'Unclassified',
+          industry: p.industry?.trim() || 'Unclassified',
+          country: p.country?.trim() || 'Unknown',
+          exchange: p.exchange?.trim() || 'Unknown',
+          quantity: 0,
+          averageCost: 0,
+          currentPrice: p.currentPrice ?? 0,
+          marketValue: 0,
+        },
+        select: { id: true },
+      });
+      createdId = created.id;
+    }
+
+    try {
+      const tx = await this.syncHoldings([{ clientId, ticker }], () =>
+        this.prisma.transaction.create({
+          data: {
+            clientId,
+            ticker,
+            type: 'BONUS',
+            quantity,
+            price: 0,
+            amount: 0,
+            date,
+            description: input.description ?? `Share adjustment +${quantity} ${ticker}`,
+            reference: input.reference,
+          },
+        }),
+      );
+      return serialize(tx);
+    } catch (error) {
+      if (createdId) {
+        try {
+          await this.prisma.holding.delete({ where: { id: createdId } });
+        } catch {
+          // Leaves an empty row at zero quantity, which the book reads as closed.
+        }
+      }
+      throw error;
+    }
   }
 
   /**

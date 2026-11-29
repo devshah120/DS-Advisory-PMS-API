@@ -22,6 +22,7 @@ import { PortfolioReconstructionModule } from './portfolio-reconstruction/portfo
 import { SubscriptionModule } from './subscription/subscription.module';
 import { CorporateActionsModule } from './corporate-actions/corporate-actions.module';
 import { ReviewPackModule } from './review-pack/review-pack.module';
+import { ReconciliationModule } from './reconciliation/reconciliation.module';
 
 @Module({
   imports: [
@@ -57,6 +58,8 @@ import { ReviewPackModule } from './review-pack/review-pack.module';
     // Automated Client Review Pack. Reads PortfolioReconstructionModule's
     // verified engines; nothing existing depends on it. See review-pack.module.ts.
     ReviewPackModule,
+    // Holdings reconciliation against a broker/demat statement. See reconciliation.module.ts.
+    ReconciliationModule,
   ],
 })
 export class AppModule {}
