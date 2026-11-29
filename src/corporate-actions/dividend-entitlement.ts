@@ -117,6 +117,11 @@ export interface Eligibility {
   /** BLOCKED when the ledger cannot support the figure; nothing may be paid on it. */
   status: 'OK' | 'BLOCKED';
   notes: string[];
+  /**
+   * Splits only: set when the ledger already holds this split's row (keyed by
+   * hand), so processing must skip the client rather than apply it again.
+   */
+  recorded?: string;
 }
 
 export function sharesHeldOnEve(input: {

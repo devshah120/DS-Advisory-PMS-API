@@ -98,9 +98,15 @@ function context(
   ca: CorporateAction = action(),
   settings: ProcessorSettings = SETTINGS,
 ): ProcessorContext {
+  // A split is applied to the shares held on the ex-date eve, which
+  // CorporateActionService attaches. These scenarios hold the same quantity
+  // then as now unless a test says otherwise.
+  const isSplit = ca.actionType === 'STOCK_SPLIT' || ca.actionType === 'REVERSE_SPLIT';
   return {
     action: ca,
-    holdings,
+    holdings: isSplit
+      ? holdings.map((h) => ({ ...h, entitlement: h.entitlement ?? { shares: h.quantity, status: 'OK' as const, notes: [] } }))
+      : holdings,
     settings,
     tx: {} as ProcessorContext['tx'],
     runReference: 'test-run',
@@ -710,5 +716,49 @@ describe('RightsIssueProcessor (PART 16)', () => {
     expect(change.transactions[0].type).toBe('RIGHTS_ENTITLEMENT');
     expect(change.transactions[0].amount).toBe(0);
     expect(change.transactions[0].quantity).toBeNull();
+  });
+});
+
+
+describe('StockSplitProcessor — from the ex-date eve', () => {
+  const processor = new StockSplitProcessor();
+  const split8 = action({ oldRatio: 1, newRatio: 8 });
+
+  it('multiplies only the eve shares; shares bought after the ex-date are already post-split', () => {
+    // 3 held on the eve (became 24), plus 5 bought after the split = 29 today pre-booking would be 8.
+    const [change] = processor.plan(
+      context([holding({ quantity: 8, averageCost: 100, entitlement: { shares: 3, status: 'OK', notes: [] } })], split8),
+    );
+    expect(change.transactions[0].quantity).toBe(21); // 3 × 7
+    expect(change.holdingUpdate!.quantity).toBe(29);
+    expect(change.holdingUpdate!.averageCost * 29).toBeCloseTo(800, 6); // total cost unchanged
+  });
+
+  it('skips a client whose split row was keyed by hand', () => {
+    const [change] = processor.plan(
+      context(
+        [holding({ entitlement: { shares: 100, status: 'OK', notes: [], recorded: 'already recorded by a SPLIT row on 2026-11-20' } })],
+        split8,
+      ),
+    );
+    expect(change.impact.status).toBe('SKIPPED');
+    expect(change.transactions).toEqual([]);
+    expect(change.holdingUpdate).toBeNull();
+  });
+
+  it('writes the row but moves no holding for a client who sold out since', () => {
+    const [change] = processor.plan(
+      context([holding({ holdingId: '', quantity: 0, averageCost: 0, entitlement: { shares: 2, status: 'OK', notes: [] } })], split8),
+    );
+    expect(change.transactions[0].quantity).toBe(14);
+    expect(change.holdingUpdate).toBeNull();
+  });
+
+  it('plans a blocked client with nothing to write', () => {
+    const [change] = processor.plan(
+      context([holding({ entitlement: { shares: 100, status: 'BLOCKED', notes: ['split by hand'] } })], split8),
+    );
+    expect(change.impact.status).toBe('BLOCKED');
+    expect(change.transactions).toEqual([]);
   });
 });

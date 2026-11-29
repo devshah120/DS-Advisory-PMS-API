@@ -61,13 +61,14 @@ import {
 } from './corporate-action.types';
 import { CorporateActionValidator } from './corporate-action.validator';
 import { formatRatioLabel, normalize, ratioMultiplier } from './ratio';
-import { SplitEvent, sharesHeldOnEve } from './dividend-entitlement';
+import { Eligibility, SplitEvent, sharesHeldOnEve, tradeDay } from './dividend-entitlement';
 import { demergerTermsOf, parentLotsOnEve, parentSymbolAfter } from './demerger';
 import { POSITION_MOVING_TYPES, replayLots as replayPosition } from '../holdings/ledger-replay';
 import {
   isBulkImportClient,
   isImportArtifact,
   JUN30_REBASE_DATE,
+  shareDelta,
 } from '../analytics/calculators/flows';
 import {
   AffectedHolding,
@@ -113,7 +114,9 @@ export type EntitlementSubject = Pick<
   CorporateAction,
   'symbol' | 'actionType' | 'exDate' | 'recordDate' | 'market' | 'company'
 > &
-  Partial<Pick<CorporateAction, 'newSymbol' | 'newCompany' | 'effectiveDate' | 'details'>>;
+  Partial<
+    Pick<CorporateAction, 'id' | 'newSymbol' | 'newCompany' | 'effectiveDate' | 'details' | 'oldRatio' | 'newRatio'>
+  >;
 
 /**
  * Statuses a merged report never changes. PROCESSED is booked; PROCESSING
@@ -128,6 +131,23 @@ const CLOSED_TO_MERGE: ReadonlySet<CorporateActionStatus> = new Set<CorporateAct
 
 /** Actions that change the share count by a ratio, which a later dividend's entitlement must pass through. */
 const SPLIT_TYPES: CorporateActionType[] = ['STOCK_SPLIT', 'REVERSE_SPLIT', 'BONUS_ISSUE', 'STOCK_DIVIDEND'];
+
+/**
+ * Splits processed from the ex-date eve (see withSplitEntitlements). Bonus
+ * issues still go through BonusProcessor on today's holding, so they keep the
+ * general confidence gate.
+ */
+export const EVE_SPLIT_TYPES: ReadonlySet<CorporateActionType> = new Set<CorporateActionType>([
+  'STOCK_SPLIT',
+  'REVERSE_SPLIT',
+]);
+
+/** How far a hand-keyed split row may sit from the ex-date and still be that split's row. */
+const SPLIT_ROW_MATCH_DAYS = 10;
+
+function daysBetweenKeys(a: string, b: string): number {
+  return Math.round((Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`)) / 86_400_000);
+}
 
 @Injectable()
 export class CorporateActionService {
@@ -1236,10 +1256,161 @@ export class CorporateActionService {
     }));
 
     if (action.actionType === 'DEMERGER') return this.withDemergerLots(action, current, db);
+    if (EVE_SPLIT_TYPES.has(action.actionType)) return this.withSplitEntitlements(action, current, db);
 
     return CASH_ENTITLEMENT_TYPES.has(action.actionType)
       ? this.withEntitlements(action, current, db)
       : current;
+  }
+
+  /**
+   * A split's entitlement: shares held at the close before the ex-date, the
+   * same rule dividends use. StockSplitProcessor used to multiply TODAY's
+   * holding, which over-multiplies anything bought after the ex-date and
+   * cannot see a split the desk already recorded. Three checks per client:
+   *
+   *  - eve shares, worked back from today's holding (sharesHeldOnEve);
+   *  - `splitRecorded`: a SPLIT/BONUS/REVERSE_SPLIT row already in the ledger
+   *    near the ex-date means the split was keyed by hand, so it is skipped;
+   *  - a holding that is already about `multiplier` times what its ledger
+   *    replays to was split by hand ON THE HOLDING (the APH case) with no
+   *    row. Multiplying it again would compound the split, so it is BLOCKED.
+   *
+   * Clients who held on the eve and sold out since are included: their later
+   * sales are in post-split shares, and the split row is what reconciles them.
+   */
+  private async withSplitEntitlements(
+    action: EntitlementSubject,
+    current: AffectedHolding[],
+    db: TxClient | PrismaService,
+  ): Promise<AffectedHolding[]> {
+    const exDate = action.exDate ?? action.effectiveDate ?? action.recordDate;
+    if (!exDate) {
+      throw new BadRequestException(`${action.symbol} ${action.actionType} has no ex-date to measure entitlement on.`);
+    }
+    const multiplier =
+      action.oldRatio && action.newRatio && action.oldRatio > 0 ? action.newRatio / action.oldRatio : null;
+
+    const [ledger, otherSplits, baselines] = await Promise.all([
+      db.transaction.findMany({
+        where: { ticker: action.symbol },
+        select: { clientId: true, ticker: true, type: true, quantity: true, date: true },
+      }),
+      db.corporateAction.findMany({
+        where: {
+          symbol: action.symbol,
+          actionType: { in: SPLIT_TYPES },
+          status: { notIn: ['REJECTED', 'CANCELLED'] },
+          ...(action.id ? { id: { not: action.id } } : {}),
+        },
+      }),
+      db.portfolioBaseline.findMany({
+        select: { clientId: true, baselineDate: true, holdings: { where: { ticker: action.symbol }, select: { quantity: true } } },
+      }),
+    ]);
+
+    const market = action.market;
+    const exDay = tradeDay(exDate, market);
+    const splits = otherSplits.map(toSplitEvent);
+    const rawByClient = groupBy(ledger, (r) => r.clientId);
+    const rowsByClient = await this.importRowsAtBaseline(groupBy(ledger, (r) => r.clientId), db);
+    const baselineOf = new Map(baselines.map((b) => [b.clientId, b]));
+
+    const anchor = new Map<string, number>();
+    for (const h of current) anchor.set(h.clientId, (anchor.get(h.clientId) ?? 0) + h.quantity);
+
+    /** Shares the ledger (plus a stored bulk-import baseline) says are held now. */
+    const replayedQuantity = (clientId: string): number => {
+      const rows = rawByClient.get(clientId) ?? [];
+      const base = baselineOf.get(clientId);
+      if (base && isBulkImportClient({ baselineDate: base.baselineDate })) {
+        const opening = base.holdings.reduce((s, h) => s + h.quantity, 0);
+        return rows
+          .filter((r) => r.date > base.baselineDate && !isImportArtifact(r, true))
+          .reduce((s, r) => s + shareDelta(r), opening);
+      }
+      return rows.reduce((s, r) => s + shareDelta(r), 0);
+    };
+
+    const entitlementOf = (clientId: string, isHolder: boolean): Eligibility => {
+      const rows = rowsByClient.get(clientId) ?? [];
+      const eligibility = sharesHeldOnEve({
+        rows,
+        ticker: action.symbol,
+        exDate,
+        market,
+        splits,
+        anchorQuantity: anchor.get(clientId) ?? 0,
+      });
+
+      const recorded = rows.find(
+        (r) =>
+          (r.type === 'SPLIT' || r.type === 'BONUS' || r.type === 'REVERSE_SPLIT') &&
+          Math.abs(daysBetweenKeys(tradeDay(r.date, market), exDay)) <= SPLIT_ROW_MATCH_DAYS,
+      );
+      if (recorded) {
+        return {
+          ...eligibility,
+          recorded: `already recorded by a ${recorded.type} row on ${tradeDay(recorded.date, market)}`,
+        };
+      }
+
+      const held = anchor.get(clientId) ?? 0;
+      const replayed = replayedQuantity(clientId);
+      if (isHolder && multiplier && Math.abs(multiplier - 1) > 0.05 && replayed > 1e-9) {
+        const ratio = held / replayed;
+        if (Math.abs(ratio - multiplier) / multiplier < 0.02) {
+          return {
+            ...eligibility,
+            status: 'BLOCKED',
+            notes: [
+              ...eligibility.notes,
+              `The holding (${normalize(held)}) is already ${normalize(ratio)}× what the ledger replays to ` +
+                `(${normalize(replayed)}), which matches this split: it looks split by hand on the holding with ` +
+                'no SPLIT row. Record the split row (or correct the holding) instead of multiplying it again.',
+            ],
+          };
+        }
+      }
+      return eligibility;
+    };
+
+    const seen = new Set<string>();
+    const result: AffectedHolding[] = [];
+    for (const h of current) {
+      if (seen.has(h.clientId)) continue;
+      seen.add(h.clientId);
+      result.push({ ...h, entitlement: entitlementOf(h.clientId, true) });
+    }
+
+    const formerIds = [...rowsByClient.keys()].filter((id) => !seen.has(id));
+    if (formerIds.length === 0) return result;
+    const clients = await db.client.findMany({
+      where: { id: { in: formerIds } },
+      select: { id: true, name: true, currency: true },
+    });
+    for (const client of clients) {
+      const entitlement = entitlementOf(client.id, false);
+      if (entitlement.status === 'OK' && entitlement.shares <= 1e-9) continue;
+      result.push({
+        holdingId: '',
+        clientId: client.id,
+        clientName: client.name,
+        clientCurrency: client.currency,
+        ticker: action.symbol,
+        company: action.company ?? action.symbol,
+        quantity: 0,
+        averageCost: 0,
+        currentPrice: 0,
+        marketValue: 0,
+        sector: '',
+        industry: '',
+        country: '',
+        exchange: '',
+        entitlement,
+      });
+    }
+    return result;
   }
 
   /**

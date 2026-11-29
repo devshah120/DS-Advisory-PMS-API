@@ -29,7 +29,9 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../common/prisma/prisma.service';
-import { CorporateActionService } from './corporate-action.service';
+import { CorporateActionService, EVE_SPLIT_TYPES } from './corporate-action.service';
+import { HistoricalPriceService } from '../historical-price/historical-price.service';
+import { confirmSplitByPrice } from './split-confirmation';
 import { CorporateActionAuditService } from './audit.service';
 import { NormalizedCorporateAction } from './corporate-action.types';
 import {
@@ -65,6 +67,7 @@ export class CorporateActionScheduler {
     private audit: CorporateActionAuditService,
     @Inject(CORPORATE_ACTION_PROVIDERS)
     private providers: CorporateActionProvider[],
+    private prices: HistoricalPriceService,
   ) {}
 
   /**
@@ -241,8 +244,16 @@ export class CorporateActionScheduler {
       }
       const minimum = minimumConfidenceFor(action.actionType, settings.minimumConfidenceScore);
       if (action.confidenceScore < minimum) {
-        errors.push(`${name}: confidence ${action.confidenceScore} is below ${minimum}; not booked.`);
-        continue;
+        // A split's own price move is a second witness to it; see
+        // split-confirmation.ts. Only splits, because only their processor
+        // works from the ex-date eve and skips a split already keyed by hand.
+        const confirmed = EVE_SPLIT_TYPES.has(action.actionType)
+          ? await this.confirmSplitFromPrices(action, minimum)
+          : false;
+        if (!confirmed) {
+          errors.push(`${name}: confidence ${action.confidenceScore} is below ${minimum}; not booked.`);
+          continue;
+        }
       }
 
       try {
@@ -278,6 +289,58 @@ export class CorporateActionScheduler {
     });
 
     return { processed, waiting, errors };
+  }
+
+  /**
+   * Lifts a single-source split to the booking bar when the market's own
+   * price move confirms the ratio, and records why either way: the outcome is
+   * written to the action's notes (the Event Center's "Not processed" row is
+   * otherwise unexplained) and to the audit log.
+   */
+  private async confirmSplitFromPrices(
+    action: { id: string; symbol: string; exDate: Date | null; effectiveDate: Date; oldRatio: number | null; newRatio: number | null; confidenceScore: number },
+    minimum: number,
+  ): Promise<boolean> {
+    const exDate = action.exDate ?? action.effectiveDate;
+    const exDay = exDate.toISOString().slice(0, 10);
+    const multiplier = action.oldRatio && action.newRatio ? action.newRatio / action.oldRatio : NaN;
+
+    let eveClose: number | null = null;
+    let exClose: number | null = null;
+    try {
+      const [eve, ex] = await Promise.all([
+        this.prices.resolveClose(action.symbol, new Date(exDate.getTime() - 86_400_000)),
+        this.prices.resolveClose(action.symbol, exDate),
+      ]);
+      // The ex-date close must be THAT session's, and the eve a settled close
+      // before it; anything carried forward proves nothing about the split.
+      if (ex && ex.priceDate === exDay && ex.status === 'close') exClose = ex.price;
+      if (eve && eve.priceDate < exDay && eve.status === 'close') eveClose = eve.price;
+    } catch (error) {
+      this.logger.warn(`Price check for ${action.symbol} split failed: ${(error as Error).message}`);
+    }
+
+    const check = confirmSplitByPrice({ multiplier, eveClose, exClose });
+    const note = `Single-source split; ${check.reason}.`;
+
+    if (check.confirmed) {
+      await this.prisma.corporateAction.update({
+        where: { id: action.id },
+        data: { confidenceScore: Math.max(action.confidenceScore, minimum), notes: note },
+      });
+      await this.audit.record({
+        corporateActionId: action.id,
+        action: 'PRICE_CONFIRMED',
+        actor: SYSTEM_ACTOR,
+        before: { confidenceScore: action.confidenceScore },
+        after: { confidenceScore: Math.max(action.confidenceScore, minimum), eveClose, exClose, implied: check.implied },
+        reason: note,
+      });
+      return true;
+    }
+
+    await this.prisma.corporateAction.update({ where: { id: action.id }, data: { notes: `${note} Waiting for a second source or a manual check.` } });
+    return false;
   }
 
   /**
@@ -343,10 +406,11 @@ const DIVIDEND_MINIMUM_CONFIDENCE = 75;
  * Only these types take the dividend bar. Everything else keeps the general
  * setting (default 90):
  * - Ratio actions (STOCK_SPLIT, REVERSE_SPLIT, BONUS_ISSUE, STOCK_DIVIDEND,
- *   RIGHTS_ISSUE, SPIN_OFF). StockSplitProcessor multiplies TODAY's holding
- *   and does not look for a split row the desk keyed by hand, so a split from
- *   one secondary source could double a position, or over-multiply shares
- *   bought after the ex-date.
+ *   RIGHTS_ISSUE, SPIN_OFF). A wrong ratio multiplies positions, so a single
+ *   secondary source is not enough on its own. Splits (not bonuses) may still
+ *   book below the bar when the ex-date price move confirms the ratio: their
+ *   processor works from the ex-date eve, skips a split keyed by hand, and
+ *   blocks a holding already split by hand (see confirmSplitFromPrices).
  * - RETURN_OF_CAPITAL, because it rewrites cost basis.
  * - CASH_DISTRIBUTION, because it is unclassified until someone decides what
  *   the payment actually is.

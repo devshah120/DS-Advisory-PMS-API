@@ -23,6 +23,7 @@
  */
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../common/prisma/prisma.module';
+import { HistoricalPriceModule } from '../historical-price/historical-price.module';
 import { CorporateActionAuditService } from './audit.service';
 import { CorporateActionScheduler } from './corporate-action.scheduler';
 import { CorporateActionService } from './corporate-action.service';
@@ -46,7 +47,9 @@ import { CORPORATE_ACTION_PROVIDERS } from './providers/corporate-actions.tokens
 import { ReconciliationService } from './reconciliation.service';
 
 @Module({
-  imports: [PrismaModule],
+  // Historical prices: the scheduler confirms a single-source split from the
+  // ex-date price move before booking it (split-confirmation.ts).
+  imports: [PrismaModule, HistoricalPriceModule],
   controllers: [CorporateActionsController, DemergersController],
   providers: [
     CorporateActionService,

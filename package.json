@@ -31,6 +31,7 @@
     "repair:client-benchmarks": "ts-node -r tsconfig-paths/register src/analytics/scripts/repair-client-benchmarks.ts",
     "repair:price-bar-ids": "ts-node -r tsconfig-paths/register src/analytics/scripts/repair-price-bar-ids.ts",
     "seed:heg-demerger": "ts-node -r tsconfig-paths/register src/analytics/scripts/seed-heg-demerger.ts",
+    "process:due-actions": "ts-node -r tsconfig-paths/register src/analytics/scripts/process-due-actions.ts",
     "reconcile:ledger": "ts-node -T --project scripts/tsconfig.json scripts/reconcile-ledger.ts"
   },
   "dependencies": {

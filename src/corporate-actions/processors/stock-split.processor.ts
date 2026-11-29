@@ -82,8 +82,49 @@ export class StockSplitProcessor implements CorporateActionProcessor {
   ): PlannedClientChange {
     const { action, settings, runReference } = context;
 
+    /**
+     * The split applies to the shares held at the close before the ex-date,
+     * not to today's holding. Shares bought since were bought post-split, in
+     * post-split units, and multiplying them again would inflate the position.
+     * CorporateActionService attaches the eve figure (withSplitEntitlements).
+     */
+    const entitlement = holding.entitlement;
+    if (!entitlement) {
+      throw new Error(
+        `${action.symbol} ${action.actionType}: no ex-date entitlement for ${holding.clientName}. ` +
+          'CorporateActionService must attach it before planning.',
+      );
+    }
+
+    const unchanged = (status: string, note: string): PlannedClientChange => ({
+      impact: {
+        clientId: holding.clientId,
+        clientName: holding.clientName,
+        symbol: holding.ticker,
+        quantityBefore: holding.quantity,
+        quantityAfter: holding.quantity,
+        averageCostBefore: holding.averageCost,
+        averageCostAfter: holding.averageCost,
+        marketValueBefore: holding.marketValue,
+        marketValueAfter: holding.marketValue,
+        cashImpact: 0,
+        currency: holding.clientCurrency,
+        fractionalShares: 0,
+        status,
+        note,
+      },
+      transactions: [],
+      holdingUpdate: null,
+      newHolding: null,
+    });
+
+    if (entitlement.status === 'BLOCKED') return unchanged('BLOCKED', entitlement.notes.join(' '));
+    // Keyed by hand already: applying it again would compound the split.
+    if (entitlement.recorded) return unchanged('SKIPPED', `Split ${entitlement.recorded}; left as recorded.`);
+
+    const eveShares = entitlement.shares;
     const result = applyRatio({
-      quantityBefore: holding.quantity,
+      quantityBefore: eveShares,
       averageCostBefore: holding.averageCost,
       oldRatio,
       newRatio,
@@ -92,7 +133,14 @@ export class StockSplitProcessor implements CorporateActionProcessor {
         settings.cashInLieuPolicy === 'MARKET_PRICE' ? holding.currentPrice : holding.averageCost,
     });
 
-    const deltaQuantity = normalize(result.quantityAfter - holding.quantity);
+    // The shares the split adds (negative for a reverse split), measured on
+    // the eve, and today's holding moved by exactly that.
+    const deltaQuantity = normalize(result.quantityAfter - eveShares);
+    const quantityAfter = normalize(holding.quantity + deltaQuantity);
+    // Total cost is unchanged, less any basis that left with a cashed fraction.
+    const basisOut = normalize(result.totalCostBefore - result.totalCostAfter);
+    const costAfter = normalize(holding.quantity * holding.averageCost - basisOut);
+    const averageCostAfter = quantityAfter > 1e-9 ? normalize(costAfter / quantityAfter) : holding.averageCost;
 
     /**
      * Market value is recomputed at the CURRENT price, unadjusted.
@@ -111,7 +159,7 @@ export class StockSplitProcessor implements CorporateActionProcessor {
      * and this engine does not forge prices. The reconciliation step reports
      * the transient variance rather than papering over it.
      */
-    const marketValueAfter = normalize(result.quantityAfter * holding.currentPrice);
+    const marketValueAfter = normalize(quantityAfter * holding.currentPrice);
 
     const transactions: PlannedTransaction[] = [];
 
@@ -139,8 +187,7 @@ export class StockSplitProcessor implements CorporateActionProcessor {
         date: action.effectiveDate,
         description:
           `${label} ${isReverse ? 'reverse split' : 'stock split'} — ` +
-          `${trim(holding.quantity)} → ${trim(result.quantityAfter)} shares, ` +
-          `average cost ${trim(holding.averageCost)} → ${trim(result.averageCostAfter)}`,
+          `${trim(eveShares)} shares held on the ex-date eve became ${trim(result.quantityAfter)}`,
         reference: runReference,
       });
     }
@@ -174,27 +221,37 @@ export class StockSplitProcessor implements CorporateActionProcessor {
         clientName: holding.clientName,
         symbol: holding.ticker,
         quantityBefore: holding.quantity,
-        quantityAfter: result.quantityAfter,
+        quantityAfter: holding.holdingId ? quantityAfter : 0,
         averageCostBefore: holding.averageCost,
-        averageCostAfter: result.averageCostAfter,
+        averageCostAfter: holding.holdingId ? averageCostAfter : 0,
         marketValueBefore: holding.marketValue,
         marketValueAfter,
         cashImpact: result.cashInLieu,
         currency: holding.clientCurrency,
         fractionalShares: result.fractionalShares,
+        basisReduction: basisOut,
         status: 'READY',
         note:
-          result.fractionalShares > 0
-            ? `${trim(result.fractionalShares)} fractional share ${fractionNote(context)}`
-            : null,
+          [
+            result.fractionalShares > 0
+              ? `${trim(result.fractionalShares)} fractional share ${fractionNote(context)}.`
+              : null,
+            holding.holdingId ? null : 'Sold out since the ex-date; split row written so later sales reconcile.',
+            ...entitlement.notes,
+          ]
+            .filter(Boolean)
+            .join(' ') || null,
       },
       transactions,
-      holdingUpdate: {
-        holdingId: holding.holdingId,
-        quantity: result.quantityAfter,
-        averageCost: result.averageCostAfter,
-        marketValue: marketValueAfter,
-      },
+      // A former holder has no Holding row to move; the ledger row is enough.
+      holdingUpdate: holding.holdingId
+        ? {
+            holdingId: holding.holdingId,
+            quantity: quantityAfter,
+            averageCost: averageCostAfter,
+            marketValue: marketValueAfter,
+          }
+        : null,
       newHolding: null,
     };
   }
