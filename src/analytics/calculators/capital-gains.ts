@@ -1,5 +1,5 @@
 import { Market, fiscalYearOf, fiscalYearRange, fiscalYearLabel } from '../../common/market-scope';
-import { RealizedGainRow } from './tax-lots';
+import { RealizedGainRow, istDayKey } from './tax-lots';
 
 /**
  * Capital-gains aggregation — the shape a client's tax statement takes.
@@ -38,12 +38,21 @@ export interface CapitalGainsSummary {
   periodEnd: Date;
   shortTerm: GainBucket;
   longTerm: GainBucket;
-  /** Short + long, netted. Not a taxable figure on its own — see the note below. */
+  /**
+   * Same-day squared-off trades — speculative business income (s.43(5)), not
+   * a capital gain. Kept out of both terms so a set-off never mixes them: a
+   * speculative loss can only be set off against speculative income.
+   */
+  intraday: GainBucket;
+  /** Short + long: the delivery capital gains, without intraday. */
+  capitalGains: GainBucket;
+  /**
+   * Every realized row, intraday included — the period's realized P&L. Not a
+   * taxable figure on its own.
+   */
   total: GainBucket;
   rows: RealizedGainRow[];
 }
-
-const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 const emptyBucket = (): GainBucket => ({
   gains: 0,
@@ -74,6 +83,11 @@ function accumulate(bucket: GainBucket, row: RealizedGainRow): void {
   bucket.transactions += 1;
 }
 
+/** The fiscal year a sale is filed in, read on its IST calendar day. */
+function fiscalYearOfSale(soldOn: Date, market: Market): number {
+  return fiscalYearOf(new Date(`${istDayKey(soldOn)}T00:00:00.000Z`), market);
+}
+
 /**
  * Bucket realized gains into one fiscal year, by SALE date.
  *
@@ -89,24 +103,35 @@ export function capitalGainsForFiscalYear(
   const { start, end } = fiscalYearRange(fiscalYear, market);
 
   /**
-   * `fiscalYearRange` returns the last DAY, at midnight. A sale timestamped
-   * later on that same day (any real trade time) would fall outside a naive
-   * `<= end` comparison and vanish from the year entirely — landing in no
-   * bucket at all, since the next year starts the following day. Comparing
-   * against the instant before the next year opens closes that gap.
+   * Compared on the IST calendar day of the sale against the year's first and
+   * last day. That closes two gaps at once: a sale timed late on 31-March
+   * would fall outside a naive `<= end` (midnight) and vanish from every year,
+   * and a 1-April sale stamped at IST midnight (18:30 UTC on 31-March) would be
+   * filed in the year before.
    */
-  const endExclusive = new Date(end.getTime() + MS_PER_DAY);
+  const firstDay = start.toISOString().slice(0, 10);
+  const lastDay = end.toISOString().slice(0, 10);
 
   const rows = allGains
-    .filter((g) => g.soldOn >= start && g.soldOn < endExclusive)
+    .filter((g) => {
+      const day = istDayKey(g.soldOn);
+      return day >= firstDay && day <= lastDay;
+    })
     .sort((a, b) => a.soldOn.getTime() - b.soldOn.getTime());
 
   const shortTerm = emptyBucket();
   const longTerm = emptyBucket();
+  const intraday = emptyBucket();
+  const capitalGains = emptyBucket();
   const total = emptyBucket();
 
   for (const row of rows) {
-    accumulate(row.term === 'SHORT' ? shortTerm : longTerm, row);
+    if (row.term === 'INTRADAY') {
+      accumulate(intraday, row);
+    } else {
+      accumulate(row.term === 'SHORT' ? shortTerm : longTerm, row);
+      accumulate(capitalGains, row);
+    }
     accumulate(total, row);
   }
 
@@ -118,6 +143,8 @@ export function capitalGainsForFiscalYear(
     periodEnd: end,
     shortTerm,
     longTerm,
+    intraday,
+    capitalGains,
     total,
     rows,
   };
@@ -130,7 +157,7 @@ export function capitalGainsForFiscalYear(
  * of history and one with three months both produce exactly the years they have.
  */
 export function fiscalYearsCovered(allGains: RealizedGainRow[], market: Market): number[] {
-  const years = new Set(allGains.map((g) => fiscalYearOf(g.soldOn, market)));
+  const years = new Set(allGains.map((g) => fiscalYearOfSale(g.soldOn, market)));
   return [...years].sort((a, b) => b - a);
 }
 

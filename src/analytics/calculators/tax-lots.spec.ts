@@ -110,12 +110,37 @@ describe('replayLots — FIFO ordering', () => {
 });
 
 describe('replayLots — holding period and term', () => {
-  it('treats exactly 365 days as SHORT term', () => {
-    // "More than twelve months" — the boundary is strictly greater than.
-    expect(classifyTerm(365, 'INDIA')).toBe('SHORT');
-    expect(classifyTerm(366, 'INDIA')).toBe('LONG');
-    expect(classifyTerm(365, 'US')).toBe('SHORT');
-    expect(classifyTerm(366, 'US')).toBe('LONG');
+  it('treats exactly twelve months as SHORT term', () => {
+    // "Not more than twelve months" — the boundary is strictly greater than.
+    expect(classifyTerm(d('2024-01-10'), d('2025-01-10'), 'EQUITY')).toBe('SHORT');
+    expect(classifyTerm(d('2024-01-10'), d('2025-01-11'), 'EQUITY')).toBe('LONG');
+  });
+
+  it('counts calendar months, so a 29-February inside the window cannot flip the term', () => {
+    // 1-Mar-2023 → 1-Mar-2024 is 366 days but exactly twelve months: SHORT.
+    // A "> 365 days" rule would call it long-term and apply the lower rate.
+    expect(holdingDaysBetween(d('2023-03-01'), d('2024-03-01'))).toBe(366);
+    expect(classifyTerm(d('2023-03-01'), d('2024-03-01'), 'EQUITY')).toBe('SHORT');
+    expect(classifyTerm(d('2023-03-01'), d('2024-03-02'), 'EQUITY')).toBe('LONG');
+    // A 29-Feb purchase reaches twelve months on 28-Feb (no 29th to land on).
+    expect(classifyTerm(d('2024-02-29'), d('2025-02-28'), 'EQUITY')).toBe('SHORT');
+    expect(classifyTerm(d('2024-02-29'), d('2025-03-01'), 'EQUITY')).toBe('LONG');
+  });
+
+  it('needs twenty-four months for foreign shares held by an Indian resident', () => {
+    expect(classifyTerm(d('2024-01-10'), d('2025-06-10'), 'FOREIGN_EQUITY')).toBe('SHORT');
+    expect(classifyTerm(d('2024-01-10'), d('2026-01-10'), 'FOREIGN_EQUITY')).toBe('SHORT');
+    expect(classifyTerm(d('2024-01-10'), d('2026-01-11'), 'FOREIGN_EQUITY')).toBe('LONG');
+
+    const { gains } = replayLots(
+      [
+        row('BUY', 'AAPL', 10, 1_500, '2024-01-10'),
+        row('SELL', 'AAPL', 10, 2_000, '2025-06-10'), // 17 months: long in the US, short here
+      ],
+      US,
+    );
+    expect(gains[0].term).toBe('SHORT');
+    expect(gains[0].taxCategory).toBe('FOREIGN_EQUITY');
   });
 
   it('classifies a one-year-and-a-day hold as long term', () => {
@@ -146,6 +171,15 @@ describe('replayLots — holding period and term', () => {
     expect(gains[1].term).toBe('SHORT');
   });
 
+  it('reads both ledger stamp conventions as the same Indian trading day', () => {
+    // 18:30 UTC is IST midnight of the NEXT day. A buy stamped that way on the
+    // eve of 10-Jan and a sale stamped at UTC midnight are both "10-Jan".
+    const acquired = new Date('2024-01-09T18:30:00.000Z');
+    const sold = new Date('2025-01-10T00:00:00.000Z');
+    expect(holdingDaysBetween(acquired, sold)).toBe(366);
+    expect(classifyTerm(acquired, sold, 'EQUITY')).toBe('SHORT'); // exactly 12 months
+  });
+
   it('computes holding days in UTC so a DST shift cannot flip the term', () => {
     // A local-time implementation can be an hour short across a DST boundary and
     // floor to 364 — moving the rate on a boundary-case sale.
@@ -158,9 +192,10 @@ describe('replayLots — holding period and term', () => {
 describe('replayLots — corporate actions', () => {
   it('a split rebases cost per share and PRESERVES the acquisition date', () => {
     // 2-for-1: 100 shares at ₹1000 become 200 at ₹500. Total cost unchanged.
+    // The SPLIT row carries the share DELTA (+100), as StockSplitProcessor writes it.
     const ledger = [
       row('BUY', 'RELIANCE.NS', 100, 100_000, '2023-01-10'),
-      row('SPLIT', 'RELIANCE.NS', 2, 0, '2024-01-10'),
+      row('SPLIT', 'RELIANCE.NS', 100, 0, '2024-01-10'),
       row('SELL', 'RELIANCE.NS', 200, 140_000, '2025-01-10'),
     ];
 
@@ -225,7 +260,7 @@ describe('replayLots — corporate actions', () => {
     // first it would find only 100 shares and report 100 as unmatched.
     const ledger = [
       row('SELL', 'TCS.NS', 200, 140_000, '2025-01-10'),
-      row('SPLIT', 'TCS.NS', 2, 0, '2025-01-10'),
+      row('SPLIT', 'TCS.NS', 100, 0, '2025-01-10'),
       row('BUY', 'TCS.NS', 100, 100_000, '2023-01-10'),
     ];
 

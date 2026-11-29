@@ -18,22 +18,52 @@ const NSE_ARCHIVES = 'https://nsearchives.nseindia.com';
  * Main board first: a company that migrates from Emerge keeps its ISIN, and
  * after migration it is the main-board symbol that trades.
  */
-const MASTERS: { url: string; symbol: (row: Record<string, string>) => string | null }[] = [
+type MasterRow = Record<string, string>;
+
+const MASTERS: {
+  url: string;
+  symbol: (row: MasterRow) => string | null;
+  name: (row: MasterRow) => string;
+  /** The ETF list carries an underlying class (EQUITY, DEBT, COMMODITY…); the others are shares. */
+  etfUnderlying?: (row: MasterRow) => string;
+}[] = [
   {
     url: `${NSE_ARCHIVES}/content/equities/EQUITY_L.csv`,
     symbol: (r) => (r['SYMBOL'] ? `${r['SYMBOL']}.NS` : null),
+    name: (r) => r['NAMEOFCOMPANY'] ?? '',
   },
   {
     url: `${NSE_ARCHIVES}/content/equities/eq_etfseclist.csv`,
     symbol: (r) => (r['SYMBOL'] ? `${r['SYMBOL']}.NS` : null),
+    name: (r) => r['SECURITYNAME'] || r['UNDERLYINGASSET'] || '',
+    etfUnderlying: (r) => (r['ETFUNDERLYING'] ?? '').toUpperCase(),
   },
   {
     // Emerge symbols carry their series, the same "-SM.NS"/"-ST.NS" form
     // MarketService recognises as an Emerge listing.
     url: `${NSE_ARCHIVES}/emerge/corporates/content/SME_EQUITY_L.csv`,
     symbol: (r) => (r['SYMBOL'] && r['SERIES'] ? `${r['SYMBOL']}-${r['SERIES']}.NS` : null),
+    name: (r) => r['NAMEOFCOMPANY'] ?? '',
   },
 ];
+
+/** One security as NSE's masters describe it. */
+export interface NseSecurity {
+  isin: string;
+  name: string;
+  /**
+   * Set for an ETF: EQUITY, DEBT, COMMODITY, GLOBAL INDICES or HYBRID, as the
+   * ETF list classifies its underlying. Null for a share. This is what decides
+   * whether a sale is a s.112A equity gain — a gold ETF's is not.
+   */
+  etfUnderlying: string | null;
+}
+
+interface MasterCache {
+  at: number;
+  byIsin: Map<string, string>;
+  bySymbol: Map<string, NseSecurity>;
+}
 
 /** NSE republishes these daily; half a day keeps a new listing from going unresolved. */
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
@@ -75,12 +105,12 @@ function splitCsvLine(line: string): string[] {
 @Injectable()
 export class IsinResolverService {
   private readonly logger = new Logger(IsinResolverService.name);
-  private cache: { at: number; byIsin: Map<string, string> } | null = null;
-  private loading: Promise<Map<string, string>> | null = null;
+  private cache: MasterCache | null = null;
+  private loading: Promise<MasterCache> | null = null;
 
   /** ISIN → symbol for each ISIN that could be resolved; absent when not. */
   async resolve(isins: string[]): Promise<Map<string, string>> {
-    const master = await this.master();
+    const master = (await this.master()).byIsin;
     const out = new Map<string, string>();
     for (const isin of new Set(isins)) {
       const hit = master.get(isin) ?? (await this.fromYahoo(isin));
@@ -89,18 +119,35 @@ export class IsinResolverService {
     return out;
   }
 
-  private async master(): Promise<Map<string, string>> {
-    if (this.cache && Date.now() - this.cache.at < CACHE_TTL_MS) return this.cache.byIsin;
+  /**
+   * The reverse direction: symbol → ISIN, name and ETF class, for the tax
+   * reports. A '.BO' symbol is looked up under its NSE twin, which carries the
+   * same ISIN. Symbols NSE does not list are absent.
+   */
+  async describe(symbols: string[]): Promise<Map<string, NseSecurity>> {
+    const { bySymbol } = await this.master();
+    const out = new Map<string, NseSecurity>();
+    for (const symbol of new Set(symbols)) {
+      const s = symbol.toUpperCase();
+      const hit = bySymbol.get(s) ?? (s.endsWith('.BO') ? bySymbol.get(`${s.slice(0, -3)}.NS`) : undefined);
+      if (hit) out.set(symbol, hit);
+    }
+    return out;
+  }
+
+  private async master(): Promise<MasterCache> {
+    if (this.cache && Date.now() - this.cache.at < CACHE_TTL_MS) return this.cache;
     // One download for every concurrent upload, not one each.
     this.loading ??= this.loadMasters().finally(() => (this.loading = null));
     return this.loading;
   }
 
-  private async loadMasters(): Promise<Map<string, string>> {
+  private async loadMasters(): Promise<MasterCache> {
     const map = new Map<string, string>();
+    const bySymbol = new Map<string, NseSecurity>();
     let loadedAny = false;
 
-    for (const { url, symbol } of MASTERS) {
+    for (const { url, symbol, name, etfUnderlying } of MASTERS) {
       try {
         const res = await fetch(url, {
           headers: { 'User-Agent': UA, Accept: 'text/csv,*/*' },
@@ -117,6 +164,13 @@ export class IsinResolverService {
           const isin = row['ISIN']?.toUpperCase();
           const sym = symbol(row);
           if (isin && sym && !map.has(isin)) map.set(isin, sym.toUpperCase());
+          if (isin && sym && !bySymbol.has(sym.toUpperCase())) {
+            bySymbol.set(sym.toUpperCase(), {
+              isin,
+              name: name(row).trim(),
+              etfUnderlying: etfUnderlying ? etfUnderlying(row) || 'EQUITY' : null,
+            });
+          }
         }
         loadedAny = true;
       } catch (error) {
@@ -125,12 +179,12 @@ export class IsinResolverService {
     }
 
     if (loadedAny) {
-      this.cache = { at: Date.now(), byIsin: map };
-      return map;
+      this.cache = { at: Date.now(), byIsin: map, bySymbol };
+      return this.cache;
     }
     // NSE unreachable: a stale master beats none, and with none at all every
     // row still falls through to Yahoo and, failing that, to the user.
-    return this.cache?.byIsin ?? map;
+    return this.cache ?? { at: 0, byIsin: map, bySymbol };
   }
 
   /** Yahoo's search resolves most ISINs; an Indian listing is preferred on NSE. */

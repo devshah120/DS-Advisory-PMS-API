@@ -67,6 +67,15 @@ export const CONTENT_W = PAGE_W - MARGIN * 2;
 export const GUTTER = 16;
 export const COL_W = (CONTENT_W - GUTTER) / 2;
 
+/**
+ * The CURRENT page's size. The furniture below reads it rather than the A4
+ * portrait constants, so a landscape document (the tax schedules) gets a
+ * banner and rules that span its own width. Identical to PAGE_W / PAGE_H on
+ * a portrait page.
+ */
+const pageW = (doc: jsPDF) => doc.internal.pageSize.getWidth();
+const pageH = (doc: jsPDF) => doc.internal.pageSize.getHeight();
+
 export const FIRM_NAME = 'Giriraj Global Consultants';
 
 /** The one line every document closes on. */
@@ -251,7 +260,7 @@ export function newDoc(orientation: 'portrait' | 'landscape' = 'portrait'): jsPD
 export function drawBanner(doc: jsPDF, docType?: string): number {
   const h = 54;
   doc.setFillColor(...NAVY);
-  doc.rect(0, 0, PAGE_W, h, 'F');
+  doc.rect(0, 0, pageW(doc), h, 'F');
 
   const titleY = docType ? 26 : 32;
   doc.setFont(PDF_FONT, 'bold');
@@ -263,7 +272,7 @@ export function drawBanner(doc: jsPDF, docType?: string): number {
   doc.setFontSize(9);
   doc.setTextColor(...LIGHT_NAVY);
   if (docType) doc.text(docType, MARGIN, 41);
-  doc.text('PRIVATE & CONFIDENTIAL', PAGE_W - MARGIN, titleY, { align: 'right' });
+  doc.text('PRIVATE & CONFIDENTIAL', pageW(doc) - MARGIN, titleY, { align: 'right' });
 
   return h + 20;
 }
@@ -287,17 +296,17 @@ export function drawIdentity(
   doc.setFont(PDF_FONT, 'normal');
   doc.setFontSize(10);
   doc.setTextColor(...MUTED);
-  doc.text(`Statement as at ${fmtDate(asOf)}`, PAGE_W - MARGIN, y, { align: 'right' });
+  doc.text(`Statement as at ${fmtDate(asOf)}`, pageW(doc) - MARGIN, y, { align: 'right' });
 
   let cursor = y + 15;
 
-  const wrapped = doc.splitTextToSize(subLine, CONTENT_W);
+  const wrapped = doc.splitTextToSize(subLine, pageW(doc) - MARGIN * 2);
   doc.text(wrapped, MARGIN, cursor);
   cursor += wrapped.length * 12;
 
   doc.setDrawColor(...BORDER);
   doc.setLineWidth(RULE_W);
-  doc.line(MARGIN, cursor, PAGE_W - MARGIN, cursor);
+  doc.line(MARGIN, cursor, pageW(doc) - MARGIN, cursor);
 
   return cursor + 16;
 }
@@ -340,8 +349,9 @@ export function drawAmountsCaption(
   doc: jsPDF,
   currency: string,
   y: number,
-  right = PAGE_W - MARGIN,
+  right?: number,
 ): number {
+  right = right ?? pageW(doc) - MARGIN;
   const size = 9;
   doc.setFont(PDF_FONT, 'italic');
   doc.setFontSize(size);
@@ -384,18 +394,18 @@ export function drawFooter(
 
   doc.setFont(PDF_FONT, 'italic');
   doc.setFontSize(8);
-  const wrapped = lines.flatMap((l) => doc.splitTextToSize(l, CONTENT_W) as string[]);
+  const wrapped = lines.flatMap((l) => doc.splitTextToSize(l, pageW(doc) - MARGIN * 2) as string[]);
   const needed = wrapped.length * 10 + 20;
 
   let cursor = y + 14;
-  if (cursor + needed > PAGE_H - MARGIN) {
+  if (cursor + needed > pageH(doc) - MARGIN) {
     doc.addPage();
     cursor = MARGIN + 10;
   }
 
   doc.setDrawColor(...BORDER);
   doc.setLineWidth(RULE_W);
-  doc.line(MARGIN, cursor - 8, PAGE_W - MARGIN, cursor - 8);
+  doc.line(MARGIN, cursor - 8, pageW(doc) - MARGIN, cursor - 8);
 
   doc.setTextColor(...MUTED);
   for (const line of wrapped) {
@@ -433,7 +443,7 @@ export function stampPageNumbers(doc: jsPDF, footer?: string): void {
  */
 export function drawSectionTitle(doc: jsPDF, title: string, y: number, minBodyH = 60): number {
   let cursor = y;
-  if (cursor + minBodyH > PAGE_H - MARGIN - 30) {
+  if (cursor + minBodyH > pageH(doc) - MARGIN - 30) {
     doc.addPage();
     cursor = MARGIN + 10;
   }

@@ -2,22 +2,40 @@ import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { Actor, assertCanAccessClient } from '../common/ownership-scope';
 import { Market, currencyForMarket, fiscalYearOf } from '../common/market-scope';
-import { LotLedgerRow, replayLots, RealizedGainRow, OpenLot } from '../analytics/calculators/tax-lots';
+import {
+  LotLedgerRow,
+  replayLots,
+  RealizedGainRow,
+  OpenLot,
+  TaxCategory,
+  istDayKey,
+} from '../analytics/calculators/tax-lots';
 import {
   CapitalGainsSummary,
   capitalGainsByYear,
   capitalGainsForFiscalYear,
   fiscalYearsCovered,
 } from '../analytics/calculators/capital-gains';
+import { IndianTaxEstimate, estimateIndianTax } from '../analytics/calculators/indian-tax';
+import {
+  Schedule112ARow,
+  Schedule112ATotals,
+  schedule112ARows,
+  schedule112ATotals,
+} from '../analytics/calculators/schedule-112a';
+import { InstrumentInfo, TaxReferenceService } from './tax/tax-reference.service';
+import { isBulkImportClient } from '../analytics/calculators/flows';
 
 /**
- * The capital-gains statement — the report a client hands to their CA.
+ * The capital-gains statement — the report a client hands to their CA — and,
+ * for the Indian book, the ITR Schedule 112A and an estimate of the tax.
  *
  * Thin by design: every judgement about WHAT a gain is lives in the pure
- * calculators (analytics/calculators/tax-lots.ts and capital-gains.ts). This
- * service only fetches the ledger, decides which market's statute applies, and
- * shapes the result for HTTP. That split is what lets the tax rules be tested
- * without a database, the same way the rest of the analytics layer works.
+ * calculators (analytics/calculators/tax-lots.ts, capital-gains.ts,
+ * indian-tax.ts and schedule-112a.ts). This service only fetches the ledger
+ * and the reference data, decides which market's rules apply, and shapes the
+ * result for HTTP. That split is what lets the tax rules be tested without a
+ * database, the same way the rest of the analytics layer works.
  *
  * The figures here are FIFO, not average cost — see the header of tax-lots.ts
  * for why that is not a preference but a filing requirement in both books.
@@ -30,12 +48,21 @@ export interface UnmatchedSale {
   proceeds: number;
 }
 
+/** A security a grandfathered lot was sold from, with no 31-Jan-2018 FMV on file. */
+export interface FmvRequest {
+  ticker: string;
+  name: string;
+  isin: string | null;
+  /** Shares sold in the selected year from pre-1-Feb-2018 lots. */
+  quantity: number;
+}
+
 export interface CapitalGainsReport {
   clientId: string;
   clientName: string;
   market: Market;
   currency: string;
-  /** Newest first. Empty when the client has never sold anything. */
+  /** Newest first. Always includes the year in progress. */
   availableYears: number[];
   /** The year this payload is FOR; null when there is nothing to report. */
   fiscalYear: number | null;
@@ -56,6 +83,14 @@ export interface CapitalGainsReport {
    */
   hasSyntheticAcquisitionDates: boolean;
   openLots: OpenLot[];
+  /** ISIN, name and tax category for every symbol on the report. */
+  instruments: Record<string, InstrumentInfo>;
+  /** India only: the s.112A lines for the selected year, in the portal's columns. */
+  schedule112A: { rows: Schedule112ARow[]; totals: Schedule112ATotals } | null;
+  /** India only: the estimated tax on the selected year. */
+  taxEstimate: IndianTaxEstimate | null;
+  /** Securities whose grandfathered lots need a 31-Jan-2018 FMV entered. */
+  fmvRequired: FmvRequest[];
 }
 
 /**
@@ -71,6 +106,11 @@ export interface CapitalGainsReport {
  * That error runs AGAINST the client, so it cannot be left implicit. The report
  * carries a flag and the UI must warn on it; the fix is real purchase dates
  * from contract notes, which is a data problem no calculation can solve.
+ *
+ * Only a bulk-import client (one whose baseline is the house 30-June date, see
+ * flows.isBulkImportClient) has these artifacts. A client onboarded from
+ * contract notes holds real pre-July dates, and warning on them would teach
+ * the desk to ignore the warning.
  */
 const IMPORT_ARTIFACT_CUTOFF = new Date('2026-07-01T23:59:59.999Z');
 
@@ -78,7 +118,10 @@ const IMPORT_ARTIFACT_CUTOFF = new Date('2026-07-01T23:59:59.999Z');
 export class CapitalGainsService {
   private readonly logger = new Logger(CapitalGainsService.name);
 
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private reference: TaxReferenceService,
+  ) {}
 
   /**
    * Replays one client's whole ledger through FIFO lots.
@@ -92,7 +135,14 @@ export class CapitalGainsService {
   private async replayClient(clientId: string, actor: Actor) {
     const client = await this.prisma.client.findUnique({
       where: { id: clientId },
-      select: { id: true, name: true, ownerId: true, market: true, currency: true },
+      select: {
+        id: true,
+        name: true,
+        ownerId: true,
+        market: true,
+        currency: true,
+        baseline: { select: { baselineDate: true } },
+      },
     });
     assertCanAccessClient(actor, client);
     if (!client) throw new NotFoundException('Client not found');
@@ -127,35 +177,62 @@ export class CapitalGainsService {
       acquisitionDate: r.acquisitionDate,
     }));
 
-    // fmv31Jan2018 is not supplied: no 31-Jan-2018 price source is wired up yet,
-    // and guessing one would substitute a wrong cost under s.112A — understating
-    // the client's basis and overstating their tax. Grandfathering therefore
-    // stays off until real FMV data exists, which is the safe direction.
-    const result = replayLots(ledger, { market });
+    const tickers = [...new Set(rows.map((r) => r.ticker).filter((t): t is string => !!t))];
+    const [instruments, fmv31Jan2018] = await Promise.all([
+      this.reference.instruments(market, tickers),
+      // Only the Indian book has grandfathering; a US lookup would always be empty.
+      market === 'INDIA' ? this.reference.fmvMap(tickers) : Promise.resolve(new Map<string, number>()),
+    ]);
+    const taxCategories = new Map<string, TaxCategory>(
+      [...instruments].map(([t, i]) => [t, i.taxCategory]),
+    );
 
-    return { client, market, ...result };
+    const result = replayLots(ledger, { market, fmv31Jan2018, taxCategories });
+
+    return { client, market, instruments, ...result };
   }
 
   /**
    * One client's capital-gains statement.
    *
-   * `fiscalYear` omitted means the most recent year with activity, so the page
-   * opens on something rather than on an empty state.
+   * `fiscalYear` omitted means the year in progress, so the page opens on
+   * "this year so far" — the year the desk is planning against.
    */
   async forClient(
     clientId: string,
     actor: Actor,
     fiscalYear?: number,
   ): Promise<CapitalGainsReport> {
-    const { client, market, gains, openLots, unmatchedSales } = await this.replayClient(
-      clientId,
-      actor,
-    );
+    const { client, market, gains, openLots, unmatchedSales, instruments } =
+      await this.replayClient(clientId, actor);
 
-    const availableYears = fiscalYearsCovered(gains, market);
+    const currentYear = fiscalYearOf(new Date(`${istDayKey(new Date())}T00:00:00.000Z`), market);
+    const availableYears = [...new Set([currentYear, ...fiscalYearsCovered(gains, market)])].sort(
+      (a, b) => b - a,
+    );
     const year = fiscalYear ?? availableYears[0] ?? null;
 
     const summary = year !== null ? capitalGainsForFiscalYear(gains, year, market) : null;
+    const describe = (ticker: string) => ({
+      isin: instruments.get(ticker)?.isin ?? null,
+      name: instruments.get(ticker)?.name ?? ticker,
+    });
+
+    let schedule112A: CapitalGainsReport['schedule112A'] = null;
+    let taxEstimate: IndianTaxEstimate | null = null;
+    if (market === 'INDIA' && summary && year !== null) {
+      const rows = schedule112ARows(summary.rows, describe);
+      schedule112A = { rows, totals: schedule112ATotals(rows) };
+      taxEstimate = estimateIndianTax(summary.rows, year);
+    }
+
+    const fmvByTicker = new Map<string, FmvRequest>();
+    for (const r of summary?.rows ?? []) {
+      if (!r.fmvRequired) continue;
+      const entry = fmvByTicker.get(r.ticker) ?? { ticker: r.ticker, ...describe(r.ticker), quantity: 0 };
+      entry.quantity += r.quantity;
+      fmvByTicker.set(r.ticker, entry);
+    }
 
     return {
       clientId: client.id,
@@ -169,8 +246,14 @@ export class CapitalGainsService {
       summary,
       allYears: capitalGainsByYear(gains, market),
       unmatchedSales,
-      hasSyntheticAcquisitionDates: this.flagSyntheticDates(gains, openLots, clientId),
+      hasSyntheticAcquisitionDates:
+        isBulkImportClient({ baselineDate: client.baseline?.baselineDate }) &&
+        this.flagSyntheticDates(gains, openLots, clientId),
       openLots,
+      instruments: Object.fromEntries(instruments),
+      schedule112A,
+      taxEstimate,
+      fmvRequired: [...fmvByTicker.values()],
     };
   }
 

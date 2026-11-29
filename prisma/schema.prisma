@@ -763,6 +763,57 @@ model PriceBar {
   @@map("price_bars")
 }
 
+/// Exchange rates for tax reporting, one row per pair per card date.
+///
+/// Schedule FA converts every foreign figure at the State Bank of India's
+/// telegraphic-transfer BUYING rate on the event's own date (Rule 115). That
+/// is a published card, not a market rate, so it is stored rather than read
+/// from Yahoo's USDINR=X, which differs from it by 0.5–1% on any given day.
+/// A date with no card (a Sunday, a bank holiday) uses the last card before
+/// it; see FxRateService.
+model FxRate {
+  id     String   @id @default(cuid()) @map("_id")
+  /// "USDINR" — INR per one unit of the base currency.
+  pair   String
+  /// The card's calendar date, at UTC midnight.
+  date   DateTime
+  rate   Float
+  /// "sbi-tt-buy" (the published card archive) | "manual" (entered by hand).
+  /// A manual rate is never overwritten by a sync.
+  source String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([pair, date])
+  @@map("fx_rates")
+}
+
+/// Fair market value on 31-January-2018 for s.112A grandfathering, per symbol.
+///
+/// Firm-wide reference data, not client data: the figure is a property of
+/// the security, so one entry serves every client who held it. Quoted per
+/// share AS IT TRADED ON 31-JAN-2018. The lot engine adjusts it for every
+/// later split, so it is never re-entered after one.
+///
+/// By s.55(2)(ac) the FMV is the HIGHEST price quoted on the exchange on
+/// 31-Jan-2018 (or on the last trading day before it, if it did not trade
+/// that day), not the closing price.
+model GrandfatheredFmv {
+  id        String   @id @default(cuid()) @map("_id")
+  symbol    String   @unique
+  fmv       Float
+  /// "manual" today; kept so an imported value stays distinguishable.
+  source    String   @default("manual")
+  /// The user who last set it.
+  updatedBy String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("grandfathered_fmv")
+}
+
 /// Named benchmarks. Client.benchmark is free text today (the live value is
 /// literally "swderfg"), and free text cannot drive a calculation.
 model Benchmark {

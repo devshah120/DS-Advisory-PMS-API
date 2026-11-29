@@ -14,6 +14,8 @@ import { PortfolioReconstructionModule } from '../portfolio-reconstruction/portf
   imports: [PrismaModule, MarketModule, PortfolioReconstructionModule],
   controllers: [HoldingsController],
   providers: [HoldingsService, ClassificationService, ContractNoteService, IsinResolverService],
-  exports: [HoldingsService, ClassificationService],
+  // IsinResolverService is shared with the tax reports (ISIN, name and ETF
+  // class per symbol for Schedule 112A) so the NSE masters download once.
+  exports: [HoldingsService, ClassificationService, IsinResolverService],
 })
 export class HoldingsModule {}

@@ -92,8 +92,8 @@ export class HistoricalPriceService {
    */
   static readonly YAHOO_SOURCE = 'yahoo-close';
 
-  /** Provenances whose `close` is a settled session close that can be served without re-checking. */
-  private static readonly SETTLED_SOURCES = [HistoricalPriceService.YAHOO_SOURCE, 'workbook', 'manual'];
+  /** Provenances whose `close` is a settled session close that can be served without re-checking. Read by the Schedule FA price series too. */
+  static readonly SETTLED_SOURCES = [HistoricalPriceService.YAHOO_SOURCE, 'workbook', 'manual'];
 
   /**
    * The longest run of calendar days with no session that is still an ordinary
