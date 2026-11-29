@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { assertLedgerWritesAllowed } from '../corporate-actions/demerger-lock';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
@@ -53,6 +54,13 @@ export class TransactionsService {
 
   async create(createTransactionDto: CreateTransactionDto, actor: Actor) {
     await this.assertOwnsClient(createTransactionDto.clientId, actor);
+    await assertLedgerWritesAllowed(this.prisma, [
+      {
+        ticker: createTransactionDto.ticker ?? null,
+        type: createTransactionDto.type,
+        date: new Date(createTransactionDto.date),
+      },
+    ]);
     const tx = await this.prisma.transaction.create({
       data: {
         ...createTransactionDto,
@@ -232,11 +240,24 @@ export class TransactionsService {
       return current;
     }
 
-    const existing = await this.prisma.transaction.findFirst({
+    const found = await this.prisma.transaction.findFirst({
       where: { id, ...relatedClientWhere(actor) },
-      select: { clientId: true, ticker: true },
+      select: { clientId: true, ticker: true, type: true, date: true, corporateActionId: true },
     });
-    if (!existing) throw new NotFoundException('Transaction not found');
+    if (!found) throw new NotFoundException('Transaction not found');
+
+    // Both the row as it is and as the edit would leave it: moving a trade
+    // INTO a demerger's protected window is as damaging as editing one in it.
+    await assertLedgerWritesAllowed(this.prisma, [
+      found,
+      {
+        ticker: data.ticker !== undefined ? (data.ticker as string | null) : found.ticker,
+        type: (data.type as string | undefined) ?? found.type,
+        date: (data.date as Date | undefined) ?? found.date,
+        corporateActionId: found.corporateActionId,
+      },
+    ]);
+    const existing = { clientId: found.clientId, ticker: found.ticker };
 
     // A changed ticker moves the trade between two positions; both are synced.
     const positions: PositionKey[] = [existing];
@@ -270,11 +291,13 @@ export class TransactionsService {
    */
   async remove(id: string, actor: Actor) {
     const where = { id, ...relatedClientWhere(actor) };
-    const existing = await this.prisma.transaction.findFirst({
+    const found = await this.prisma.transaction.findFirst({
       where,
-      select: { clientId: true, ticker: true },
+      select: { clientId: true, ticker: true, type: true, date: true, corporateActionId: true },
     });
-    if (!existing) throw new NotFoundException('Transaction not found');
+    if (!found) throw new NotFoundException('Transaction not found');
+    await assertLedgerWritesAllowed(this.prisma, [found]);
+    const existing = { clientId: found.clientId, ticker: found.ticker };
 
     const { count } = await this.syncHoldings([existing], () =>
       this.prisma.transaction.deleteMany({ where }),
@@ -300,10 +323,14 @@ export class TransactionsService {
     const unique = [...new Set(ids)];
     const where = { id: { in: unique }, ...relatedClientWhere(actor) };
 
-    const positions = await this.prisma.transaction.findMany({
+    const rows = await this.prisma.transaction.findMany({
       where,
-      select: { clientId: true, ticker: true },
+      select: { clientId: true, ticker: true, type: true, date: true, corporateActionId: true },
     });
+    // All or nothing here, unlike stale ids: a selection that sweeps up a
+    // demerger's rows must not delete the rest and half-undo the scheme.
+    await assertLedgerWritesAllowed(this.prisma, rows);
+    const positions = rows.map((r) => ({ clientId: r.clientId, ticker: r.ticker }));
 
     const { count } = await this.syncHoldings(positions, () =>
       this.prisma.transaction.deleteMany({ where }),

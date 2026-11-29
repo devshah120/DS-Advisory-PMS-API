@@ -438,12 +438,34 @@ model Transaction {
   description String?
   reference   String?
 
+  // ── Corporate-action lot fields ──────────────────────────────────────────
+  // Null on every trade. Written only by a corporate-action processor, for
+  // rows that move a LOT between securities without moving money — a demerger
+  // allotment above all. They are what lets a non-cash row carry a tax lot.
+
+  /// The CorporateAction that wrote this row. The rollback key: reversing an
+  /// action deletes exactly the rows that carry its id, and nothing else.
+  corporateActionId String?
+  /// When the holding period of the lot this row opens STARTS. A demerger
+  /// allotment keeps the parent lot's purchase date (Indian tax law counts the
+  /// holding period from the original acquisition), so it cannot be `date`,
+  /// which is the record date the shares appeared on.
+  acquisitionDate   DateTime?
+  /// Non-cash cost basis this row adds (positive) or removes (negative) — the
+  /// lot's apportioned TAX cost. `amount` stays 0, because no money moved.
+  costBasis         Float?
+  /// The share of the parent position's basis this row receives, as a fraction
+  /// (0.2760 × lot share). Lets a replay that carries a DIFFERENT basis (the
+  /// 30-June reconstruction) apportion its own figure instead of `costBasis`.
+  costFactor        Float?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([clientId])
   @@index([ticker])
   @@index([date])
+  @@index([corporateActionId])
   /// The valuation replay issues `clientId = ? AND date <= ?` once per client.
   /// Separate single-field indexes make Mongo pick one and scan the rest.
   @@index([clientId, date])
@@ -502,6 +524,15 @@ enum TransactionType {
   /// Cash distribution / return of capital (PART 15 cash leg, PART 16 of the
   /// action list). Return of capital reduces basis rather than booking income.
   RETURN_OF_CAPITAL
+  /// Demerger, parent leg. A NEGATIVE row closes the parent's pre-demerger lots
+  /// (quantity −held, costBasis −their cost); each POSITIVE row reopens one lot
+  /// at the parent's share of its cost, under the renamed symbol if the parent
+  /// changed ticker. No cash: excluded from every flow series.
+  DEMERGER_COST_ADJUSTMENT
+  /// Demerger, resulting-company leg: one lot per parent lot, carrying the
+  /// parent lot's ACQUISITION date and the resulting company's share of its
+  /// cost. A share-moving, non-cash row — never a BUY.
+  DEMERGER_ALLOTMENT
 }
 
 model Research {
@@ -1918,6 +1949,11 @@ enum CorporateActionType {
   DELISTING
   CASH_DISTRIBUTION
   RETURN_OF_CAPITAL
+  /// A scheme of arrangement (e.g. an Indian NCLT demerger): holders receive
+  /// shares of a resulting company and the parent's cost is apportioned between
+  /// the two, optionally with a parent ticker change. Terms live in `details`
+  /// (see corporate-actions/demerger.ts).
+  DEMERGER
 }
 
 /// PART 4. The only transitions the service permits are:

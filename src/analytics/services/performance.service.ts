@@ -10,6 +10,7 @@ import { Actor, assertCanAccessClient } from '../../common/ownership-scope';
 import {
   AccountingMethod,
   buildFlows,
+  demergedJun30Basis,
   FlowOptions,
   isBulkImportClient,
   isPreBaseline,
@@ -834,8 +835,22 @@ export class PerformanceService {
     const jun30 = jun30Quantities(ledger, currentQuantity, bulkImport);
     const closeOf = await this.jun30Closes([...jun30.keys()]);
     const realCostAddedSince = this.realCostAddedSinceJun30(ledger, bulkImport);
+    // Positions a demerger created or re-based (HEGAM, HEGRAPHITE out of HEG):
+    // their 30-June cost is their share of the parent's 30-June value.
+    const demerged = demergedJun30Basis(ledger, jun30, closeOf, bulkImport);
 
     return snap.positions.map((p) => {
+      const scheme = demerged.get(p.ticker);
+      if (scheme && p.quantity > 0) {
+        const costBasisTotal = (scheme.costBasisTotal / Math.max(scheme.quantity, 1e-9)) * p.quantity;
+        return {
+          ...p,
+          costBasis: costBasisTotal / p.quantity,
+          costBasisTotal,
+          unrealizedPnl: p.marketValue - costBasisTotal,
+        };
+      }
+
       const rebased = jun30.get(p.ticker);
       if (!rebased) return p;
 

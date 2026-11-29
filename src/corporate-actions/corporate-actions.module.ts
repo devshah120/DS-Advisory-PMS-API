@@ -28,6 +28,9 @@ import { CorporateActionScheduler } from './corporate-action.scheduler';
 import { CorporateActionService } from './corporate-action.service';
 import { CorporateActionValidator } from './corporate-action.validator';
 import { CorporateActionsController } from './corporate-actions.controller';
+import { DemergerService } from './demerger.service';
+import { DemergersController } from './demergers.controller';
+import { DemergerProcessor } from './processors/demerger.processor';
 import { BonusProcessor } from './processors/bonus.processor';
 import { DelistingProcessor } from './processors/delisting.processor';
 import { DividendProcessor } from './processors/dividend.processor';
@@ -44,7 +47,7 @@ import { ReconciliationService } from './reconciliation.service';
 
 @Module({
   imports: [PrismaModule],
-  controllers: [CorporateActionsController],
+  controllers: [CorporateActionsController, DemergersController],
   providers: [
     CorporateActionService,
     CorporateActionValidator,
@@ -52,6 +55,7 @@ import { ReconciliationService } from './reconciliation.service';
     CorporateActionAuditService,
     CorporateActionScheduler,
     ProcessorRegistry,
+    DemergerService,
 
     StockSplitProcessor,
     BonusProcessor,
@@ -61,6 +65,7 @@ import { ReconciliationService } from './reconciliation.service';
     MergerProcessor,
     TickerChangeProcessor,
     DelistingProcessor,
+    DemergerProcessor,
 
     FmpCorporateActionProvider,
     YahooCorporateActionProvider,

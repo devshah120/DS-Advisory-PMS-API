@@ -62,6 +62,8 @@ import {
 import { CorporateActionValidator } from './corporate-action.validator';
 import { formatRatioLabel, normalize, ratioMultiplier } from './ratio';
 import { SplitEvent, sharesHeldOnEve } from './dividend-entitlement';
+import { demergerTermsOf, parentLotsOnEve, parentSymbolAfter } from './demerger';
+import { POSITION_MOVING_TYPES, replayLots as replayPosition } from '../holdings/ledger-replay';
 import {
   isBulkImportClient,
   isImportArtifact,
@@ -110,7 +112,8 @@ const CASH_ENTITLEMENT_TYPES: ReadonlySet<CorporateActionType> = new Set<Corpora
 export type EntitlementSubject = Pick<
   CorporateAction,
   'symbol' | 'actionType' | 'exDate' | 'recordDate' | 'market' | 'company'
->;
+> &
+  Partial<Pick<CorporateAction, 'newSymbol' | 'newCompany' | 'effectiveDate' | 'details'>>;
 
 /**
  * Statuses a merged report never changes. PROCESSED is booked; PROCESSING
@@ -741,26 +744,42 @@ export class CorporateActionService {
             //    guard, so it must be claimed before any holding is touched.
             //    If a concurrent run holds it, this write throws and the whole
             //    transaction rolls back rather than double-adjusting.
-            const ledgerRow = await tx.corporateActionLedger.create({
-              data: {
-                corporateActionId: id,
-                clientId: change.impact.clientId,
-                portfolioId: change.impact.clientId,
-                securityId: action.securityId,
-                symbol: change.impact.symbol,
-                quantityBefore: change.impact.quantityBefore,
-                quantityAfter: change.impact.quantityAfter,
-                averageCostBefore: change.impact.averageCostBefore,
-                averageCostAfter: change.impact.averageCostAfter,
-                marketValueBefore: change.impact.marketValueBefore,
-                marketValueAfter: change.impact.marketValueAfter,
-                cashImpact: change.impact.cashImpact,
-                currency: change.impact.currency,
-                fractionalShares: change.impact.fractionalShares,
-                status: 'APPLIED',
-                processedAt: new Date(),
-              },
+            const ledgerData = {
+              portfolioId: change.impact.clientId,
+              securityId: action.securityId,
+              symbol: change.impact.symbol,
+              quantityBefore: change.impact.quantityBefore,
+              quantityAfter: change.impact.quantityAfter,
+              averageCostBefore: change.impact.averageCostBefore,
+              averageCostAfter: change.impact.averageCostAfter,
+              marketValueBefore: change.impact.marketValueBefore,
+              marketValueAfter: change.impact.marketValueAfter,
+              cashImpact: change.impact.cashImpact,
+              currency: change.impact.currency,
+              fractionalShares: change.impact.fractionalShares,
+              status: 'APPLIED' as const,
+              errorMessage: null as string | null,
+              transactionIds: [] as string[],
+              processedAt: new Date(),
+            };
+
+            // A row REVERSED by a rollback is claimed back in place: the
+            // (action, client) key is unique, and the ledger never deletes,
+            // so a re-run after an amendment updates the same audit line.
+            // The status condition on the update is the race guard: two runs
+            // cannot both move one REVERSED row to APPLIED.
+            const reversed = await tx.corporateActionLedger.findFirst({
+              where: { corporateActionId: id, clientId: change.impact.clientId, status: 'REVERSED' },
+              select: { id: true },
             });
+            const ledgerRow = reversed
+              ? await tx.corporateActionLedger.update({
+                  where: { id: reversed.id, status: 'REVERSED' },
+                  data: ledgerData,
+                })
+              : await tx.corporateActionLedger.create({
+                  data: { corporateActionId: id, clientId: change.impact.clientId, ...ledgerData },
+                });
 
             // 2. Transaction rows — appended, never editing existing history.
             const createdIds: string[] = [];
@@ -776,6 +795,12 @@ export class CorporateActionService {
                   date: planned.date,
                   description: planned.description,
                   reference: planned.reference,
+                  // Every engine-written row carries its action, so a rollback
+                  // can find exactly what one action wrote and nothing else.
+                  corporateActionId: id,
+                  costBasis: planned.costBasis ?? null,
+                  costFactor: planned.costFactor ?? null,
+                  acquisitionDate: planned.acquisitionDate ?? null,
                 },
                 select: { id: true },
               });
@@ -819,6 +844,11 @@ export class CorporateActionService {
             symbol: action.symbol,
             expectNewSymbol: action.newSymbol,
           });
+
+          if (action.actionType === 'DEMERGER' && reconciliation.status !== 'RECONCILIATION_FAILED') {
+            const problem = await verifyDemergerHoldings(tx, action, changes);
+            if (problem) throw new Error(`Reconciliation failed: ${problem}`);
+          }
 
           if (reconciliation.status === 'RECONCILIATION_FAILED') {
             throw new Error(`Reconciliation failed: ${reconciliation.message}`);
@@ -910,6 +940,149 @@ export class CorporateActionService {
           `processed. Cause: ${message}`,
       );
     }
+  }
+
+  /**
+   * What processing WOULD do to every affected client, for an action that need
+   * not be stored yet. Read-only: the same holdings read and the same
+   * processor `process()` uses, with nothing written. Backs the demerger form's
+   * preview, so the desk sees the per-client lots before executing.
+   */
+  async planDraft(action: CorporateAction): Promise<PlannedClientChange[]> {
+    const holdings = await this.affectedHoldings(action);
+    return this.registry.for(action.actionType).plan({
+      action,
+      holdings,
+      settings: await this.settings(),
+      // plan() never writes; the unwrapped client is safe for a dry run.
+      tx: this.prisma as unknown as TxClient,
+      runReference: `CA:${action.id}:preview`,
+    });
+  }
+
+  /**
+   * Reverses a processed demerger exactly: deletes the rows it wrote, puts
+   * every touched Holding back to what the remaining ledger replays to, and
+   * marks each client's ledger line REVERSED (kept, never deleted).
+   *
+   * Atomic, like process(). It refuses rather than guesses when anything has
+   * been booked on top of the scheme since: a trade in the resulting company
+   * or in the renamed parent would be orphaned by undoing the rows beneath it.
+   *
+   * Afterwards the action is CANCELLED (the scheduler never re-books it), or
+   * PENDING_VALIDATION when the caller is about to amend and re-run it.
+   */
+  async rollback(
+    id: string,
+    actor: Actor,
+    options: { reason?: string; nextStatus?: 'CANCELLED' | 'PENDING_VALIDATION'; request?: RequestContext } = {},
+  ): Promise<{ clientsReversed: number; transactionsDeleted: number }> {
+    const action = await this.findOrThrow(id);
+    if (action.actionType !== 'DEMERGER') {
+      throw new BadRequestException(
+        `Rollback is implemented for demergers only; ${action.actionType} has no exact inverse here yet.`,
+      );
+    }
+    if (action.status !== 'PROCESSED' && action.status !== 'FAILED') {
+      throw new BadRequestException(`${action.symbol} DEMERGER is ${action.status}; nothing to roll back.`);
+    }
+
+    const terms = demergerTermsOf(action);
+    const parentAfter = parentSymbolAfter(terms);
+    const renamed = parentAfter !== terms.parentSymbol;
+    const reason = options.reason?.trim() || 'Rolled back';
+
+    const result = await this.prisma.$transaction(
+      async (tx) => {
+        const ledger = await tx.corporateActionLedger.findMany({
+          where: { corporateActionId: id, status: 'APPLIED' },
+        });
+
+        let transactionsDeleted = 0;
+        for (const line of ledger) {
+          const clientId = line.clientId;
+          const own = await tx.transaction.findMany({
+            where: { clientId, corporateActionId: id },
+            select: { id: true },
+          });
+          const ownIds = new Set([...own.map((r) => r.id), ...line.transactionIds]);
+
+          // Anything else booked in the scheme's new symbols would lose the
+          // rows it stands on.
+          const newSymbols = renamed ? [parentAfter, terms.resultingSymbol] : [terms.resultingSymbol];
+          const foreign = await tx.transaction.findMany({
+            where: { clientId, ticker: { in: newSymbols }, id: { notIn: [...ownIds] } },
+            select: { ticker: true, type: true, date: true },
+          });
+          if (foreign.length > 0) {
+            throw new BadRequestException(
+              `Cannot roll back for client ${clientId}: ${foreign.length} later row(s) are booked in ` +
+                `${[...new Set(foreign.map((f) => f.ticker))].join(', ')}. Remove or re-key them first.`,
+            );
+          }
+
+          const deleted = await tx.transaction.deleteMany({ where: { id: { in: [...ownIds] } } });
+          transactionsDeleted += deleted.count;
+
+          // The parent, back under its original symbol, sized by what its
+          // remaining rows replay to.
+          const parentRows = await tx.transaction.findMany({
+            where: { clientId, ticker: terms.parentSymbol, type: { in: POSITION_MOVING_TYPES } },
+            orderBy: { date: 'asc' },
+          });
+          const parent = replayPosition(parentRows);
+          const holdingNow = await tx.holding.findFirst({ where: { clientId, ticker: parentAfter } });
+          if (holdingNow) {
+            await tx.holding.update({
+              where: { id: holdingNow.id },
+              data: {
+                quantity: parent.quantity,
+                averageCost: parent.quantity > 0 ? normalize(parent.costBasis / parent.quantity) : 0,
+                marketValue: normalize(parent.quantity * holdingNow.currentPrice),
+                ...(renamed ? { ticker: terms.parentSymbol, company: action.company ?? holdingNow.company } : {}),
+              },
+            });
+          }
+
+          // The resulting company: nothing else is booked in it (checked
+          // above), so the allotment was the whole position.
+          await tx.holding.deleteMany({ where: { clientId, ticker: terms.resultingSymbol } });
+
+          await tx.corporateActionLedger.update({
+            where: { id: line.id },
+            data: { status: 'REVERSED', errorMessage: reason, transactionIds: [] },
+          });
+        }
+
+        await tx.corporateAction.update({
+          where: { id },
+          data: {
+            status: options.nextStatus ?? 'CANCELLED',
+            processingDate: null,
+            notes: `${reason} (${new Date().toISOString().slice(0, 10)})`,
+          },
+        });
+
+        return { clientsReversed: ledger.length, transactionsDeleted };
+      },
+      { timeout: TRANSACTION_TIMEOUT_MS, maxWait: TRANSACTION_MAX_WAIT_MS },
+    );
+
+    await this.audit.record({
+      corporateActionId: id,
+      action: 'ROLLED_BACK',
+      actor,
+      before: { status: action.status },
+      after: { status: options.nextStatus ?? 'CANCELLED', ...result },
+      reason,
+      request: options.request,
+    });
+
+    this.logger.log(
+      `Rolled back ${action.symbol} DEMERGER: ${result.clientsReversed} client(s), ` +
+        `${result.transactionsDeleted} row(s) deleted`,
+    );
+    return result;
   }
 
   /**
@@ -1062,9 +1235,109 @@ export class CorporateActionService {
       dividendWithholdingRate: (h.client.dividendWithholdingPercent ?? 0) / 100,
     }));
 
+    if (action.actionType === 'DEMERGER') return this.withDemergerLots(action, current, db);
+
     return CASH_ENTITLEMENT_TYPES.has(action.actionType)
       ? this.withEntitlements(action, current, db)
       : current;
+  }
+
+  /**
+   * Attaches each holder's parent lots on the eve of the record date, and adds
+   * the clients who held then but have sold out since: they still receive the
+   * resulting company's shares. Read-only, like withEntitlements, and from the
+   * same few indexed reads, so it can run inside the processing transaction.
+   */
+  private async withDemergerLots(
+    action: EntitlementSubject,
+    current: AffectedHolding[],
+    db: TxClient | PrismaService,
+  ): Promise<AffectedHolding[]> {
+    const terms = demergerTermsOf(action as CorporateAction);
+    const symbols = [terms.parentSymbol, parentSymbolAfter(terms), terms.resultingSymbol];
+
+    const [ledger, renamedHoldings] = await Promise.all([
+      db.transaction.findMany({
+        where: { ticker: { in: [...new Set(symbols)] } },
+        orderBy: { date: 'asc' },
+        select: {
+          clientId: true,
+          ticker: true,
+          type: true,
+          quantity: true,
+          price: true,
+          amount: true,
+          date: true,
+          costBasis: true,
+          acquisitionDate: true,
+        },
+      }),
+      terms.renamedParentSymbol
+        ? db.holding.findMany({
+            where: { ticker: terms.renamedParentSymbol },
+            select: { clientId: true, quantity: true },
+          })
+        : Promise.resolve([] as Array<{ clientId: string; quantity: number }>),
+    ]);
+
+    const rowsByClient = groupBy(ledger, (r) => r.clientId);
+    const renamedHeld = new Map(renamedHoldings.map((h) => [h.clientId, h.quantity]));
+    const heldToday = new Map<string, number>();
+    for (const h of current) heldToday.set(h.clientId, (heldToday.get(h.clientId) ?? 0) + h.quantity);
+
+    const eligibilityOf = (clientId: string, isHolder: boolean) => {
+      const rows = rowsByClient.get(clientId) ?? [];
+      return {
+        ...parentLotsOnEve({
+          rows,
+          terms,
+          market: action.market,
+          heldToday: isHolder ? heldToday.get(clientId) ?? 0 : 0,
+          heldTodayRenamed: renamedHeld.get(clientId) ?? 0,
+        }),
+        rows,
+      };
+    };
+
+    const seen = new Set<string>();
+    const result: AffectedHolding[] = [];
+    for (const h of current) {
+      if (seen.has(h.clientId)) continue; // one plan per client, never two
+      seen.add(h.clientId);
+      result.push({ ...h, demerger: eligibilityOf(h.clientId, true) });
+    }
+
+    const formerIds = [...rowsByClient.keys()].filter((id) => !seen.has(id));
+    if (formerIds.length === 0) return result;
+
+    const clients = await db.client.findMany({
+      where: { id: { in: formerIds } },
+      select: { id: true, name: true, currency: true },
+    });
+    for (const client of clients) {
+      const demerger = eligibilityOf(client.id, false);
+      // Rows in the resulting or renamed symbol alone, with no parent held on
+      // the eve, are ordinary trades in those securities, not entitlements.
+      if (demerger.status === 'OK' && demerger.shares <= 1e-9) continue;
+      result.push({
+        holdingId: '',
+        clientId: client.id,
+        clientName: client.name,
+        clientCurrency: client.currency,
+        ticker: terms.parentSymbol,
+        company: action.company ?? terms.parentSymbol,
+        quantity: 0,
+        averageCost: 0,
+        currentPrice: 0,
+        marketValue: 0,
+        sector: '',
+        industry: '',
+        country: '',
+        exchange: '',
+        demerger,
+      });
+    }
+    return result;
   }
 
   /**
@@ -1332,6 +1605,54 @@ function withCanonicalSymbol(incoming: NormalizedCorporateAction): NormalizedCor
 /** Reads the sources Json column back into typed references. */
 function readSources(value: unknown): SourceReference[] {
   return Array.isArray(value) ? (value as SourceReference[]) : [];
+}
+
+/**
+ * The demerger half of reconciliation, run inside the transaction after every
+ * write: each client's parent and resulting-company Holding must equal what
+ * its ledger now REPLAYS to. That is the property that keeps the scheme from
+ * being undone by the next lot edit or Transactions-page sync, which rebuild
+ * a position from exactly these rows. Returns a description of the first
+ * mismatch, or null.
+ */
+async function verifyDemergerHoldings(
+  tx: TxClient,
+  action: CorporateAction,
+  changes: PlannedClientChange[],
+): Promise<string | null> {
+  const terms = demergerTermsOf(action);
+  const tickers = [parentSymbolAfter(terms), terms.resultingSymbol];
+
+  for (const change of changes) {
+    if (change.transactions.length === 0) continue;
+    const clientId = change.impact.clientId;
+
+    for (const ticker of tickers) {
+      const [rows, holding] = await Promise.all([
+        tx.transaction.findMany({
+          where: { clientId, ticker, type: { in: POSITION_MOVING_TYPES } },
+          orderBy: { date: 'asc' },
+        }),
+        tx.holding.findFirst({ where: { clientId, ticker } }),
+      ]);
+      const replayed = replayPosition(rows);
+      const held = holding?.quantity ?? 0;
+
+      if (Math.abs(replayed.quantity - held) > 1e-6) {
+        return `${change.impact.clientName} ${ticker}: ledger replays to ${replayed.quantity} shares, holding has ${held}.`;
+      }
+      if (holding && replayed.quantity > 0) {
+        const replayedAverage = replayed.costBasis / replayed.quantity;
+        if (Math.abs(replayedAverage - holding.averageCost) > 1e-4) {
+          return (
+            `${change.impact.clientName} ${ticker}: ledger replays to average cost ` +
+            `${normalize(replayedAverage)}, holding has ${holding.averageCost}.`
+          );
+        }
+      }
+    }
+  }
+  return null;
 }
 
 /** The clients a plan cannot pay, with the reason for each, or null when there are none. */

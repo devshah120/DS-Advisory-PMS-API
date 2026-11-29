@@ -22,6 +22,7 @@ import {
   RATIO_TYPES,
 } from './corporate-action.dedupe';
 import { ValidationFinding, ValidationOutcome } from './corporate-action.types';
+import { checkDemergerTerms, demergerTermsOf } from './demerger';
 
 /** Actions that must name a target security to mean anything. */
 const REQUIRES_NEW_SYMBOL: ReadonlySet<CorporateActionType> = new Set([
@@ -29,6 +30,7 @@ const REQUIRES_NEW_SYMBOL: ReadonlySet<CorporateActionType> = new Set([
   'MERGER',
   'ACQUISITION',
   'TICKER_CHANGE',
+  'DEMERGER',
 ] as CorporateActionType[]);
 
 @Injectable()
@@ -49,6 +51,7 @@ export class CorporateActionValidator {
     findings.push(...this.checkRatio(action));
     findings.push(...this.checkCash(action));
     findings.push(...this.checkTargetSecurity(action));
+    if (action.actionType === 'DEMERGER') findings.push(...checkDemergerTerms(demergerTermsOf(action)));
     findings.push(...this.checkSource(action));
     findings.push(...this.checkConflict(action));
 

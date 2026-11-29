@@ -50,6 +50,8 @@ describe('PortfolioReconstructionService — account opened after the baseline d
       },
       instrumentProfile: { findMany: jest.fn().mockResolvedValue([]) },
       holding: { findMany: jest.fn().mockResolvedValue([]) },
+      // No booked demergers: no pre-listing windows.
+      corporateAction: { findMany: jest.fn().mockResolvedValue([]) },
     } as unknown as PrismaService;
 
     // The account has no baseline row at all — the case under test.

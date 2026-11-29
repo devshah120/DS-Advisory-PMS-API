@@ -32,7 +32,8 @@ export interface HoldingsAsOfPosition {
   closingPrice: number;
   /** The session `closingPrice` is the close of; null when no price history exists. */
   priceDate: string | null;
-  priceStatus: PriceStatus | 'missing';
+  /** `unlisted`: a demerged company before listing, carried at apportioned cost. */
+  priceStatus: PriceStatus | 'missing' | 'unlisted';
   marketValue: number;
   unrealizedPnL: number;
   unrealizedPnLPercent: number;
@@ -85,7 +86,7 @@ export interface HoldingsAsOf {
     ticker: string;
     displayTicker: string;
     priceDate: string | null;
-    priceStatus: 'stale' | 'missing';
+    priceStatus: 'stale' | 'missing' | 'unlisted';
   }>;
 }
 
@@ -101,6 +102,8 @@ const STATUS_RANK: Record<HoldingsAsOfPosition['priceStatus'], number> = {
   live: 0,
   close: 0,
   stale: 1,
+  // A policy valuation, not a gap: ranked with stale, below missing.
+  unlisted: 1,
   missing: 2,
 };
 
@@ -235,12 +238,12 @@ export function buildHoldingsAsOf(
       portfolioValue,
     },
     priceExceptions: positions
-      .filter((p) => p.priceStatus === 'stale' || p.priceStatus === 'missing')
+      .filter((p) => p.priceStatus === 'stale' || p.priceStatus === 'missing' || p.priceStatus === 'unlisted')
       .map((p) => ({
         ticker: p.ticker,
         displayTicker: p.displayTicker,
         priceDate: p.priceDate,
-        priceStatus: p.priceStatus as 'stale' | 'missing',
+        priceStatus: p.priceStatus as 'stale' | 'missing' | 'unlisted',
       })),
   };
 }

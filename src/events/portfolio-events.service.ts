@@ -147,6 +147,7 @@ const CA_EVENT_MAP: Record<
   RETURN_OF_CAPITAL: { type: 'DIVIDEND', code: 'D', label: 'Return of Capital' },
   RIGHTS_ISSUE: { type: 'RIGHTS', code: 'R', label: 'Rights Issue' },
   SPIN_OFF: { type: 'MERGER', code: 'M', label: 'Spin-off' },
+  DEMERGER: { type: 'MERGER', code: 'M', label: 'Demerger' },
   MERGER: { type: 'MERGER', code: 'M', label: 'Merger' },
   ACQUISITION: { type: 'MERGER', code: 'M', label: 'Acquisition' },
   TICKER_CHANGE: { type: 'TICKER_CHANGE', code: 'T', label: 'Ticker Change' },

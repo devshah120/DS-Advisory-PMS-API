@@ -21,6 +21,7 @@
 import { CorporateAction, Prisma } from '@prisma/client';
 import { ClientImpact } from '../corporate-action.types';
 import type { Eligibility } from '../dividend-entitlement';
+import type { DemergerEligibility } from '../demerger';
 
 /**
  * The Prisma client inside an interactive transaction. Everything a processor
@@ -66,6 +67,17 @@ export interface AffectedHolding {
   entitlement?: Eligibility;
   /** Fraction withheld at source from this client's dividends (0.25 = 25%). 0 when not flagged. */
   dividendWithholdingRate?: number;
+
+  /**
+   * Demergers only: the parent's FIFO lots on the eve of the record date, and
+   * the client's existing ledger rows in the symbols the scheme touches, so
+   * the processor can size the holdings exactly as the ledger replay will.
+   * Attached by CorporateActionService; DemergerProcessor refuses to plan
+   * without it.
+   */
+  demerger?: DemergerEligibility & {
+    rows: Array<{ ticker: string | null; type: string; quantity: number | null; amount: number; date: Date; costBasis: number | null }>;
+  };
 }
 
 export interface ProcessorContext {
@@ -118,6 +130,14 @@ export interface PlannedTransaction {
   date: Date;
   description: string;
   reference: string;
+  /**
+   * Lot-transfer rows only (demerger legs). See the Transaction model: the
+   * row's non-cash basis, its share of the parent's basis, and the date the
+   * lot's holding period began. Left undefined by every other processor.
+   */
+  costBasis?: number | null;
+  costFactor?: number | null;
+  acquisitionDate?: Date | null;
 }
 
 export interface PlannedHoldingUpdate {

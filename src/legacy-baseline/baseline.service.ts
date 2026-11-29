@@ -1,7 +1,12 @@
 import { ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { HistoricalPriceService } from '../historical-price/historical-price.service';
-import { JUN30_REBASE_DATE, isImportArtifact, isHouseBaselineDate } from '../analytics/calculators/flows';
+import {
+  JUN30_REBASE_DATE,
+  isImportArtifact,
+  isHouseBaselineDate,
+  shareDelta,
+} from '../analytics/calculators/flows';
 import { CreateBaselineDto } from './dto/create-baseline.dto';
 
 export interface AutoSeedSummary {
@@ -139,12 +144,9 @@ export class BaselineService {
       if (!t.ticker || !t.quantity) continue;
       if (isImportArtifact(t, isHouseBaseline)) continue;
 
-      const delta =
-        t.type === 'BUY' || t.type === 'SPLIT' || t.type === 'BONUS'
-          ? t.quantity
-          : t.type === 'SELL'
-            ? -t.quantity
-            : 0;
+      // The shared share-count rule (flows.shareDelta), so a corporate-action
+      // row (a demerger allotment, a reverse split) rolls back as it replays.
+      const delta = shareDelta(t);
 
       if (delta !== 0) {
         sharesAddedSince.set(t.ticker, (sharesAddedSince.get(t.ticker) ?? 0) + delta);

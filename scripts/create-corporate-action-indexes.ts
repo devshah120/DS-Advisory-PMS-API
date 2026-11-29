@@ -110,6 +110,13 @@ const INDEXES: IndexSpec[] = [
     name: 'corporate_action_audit_log_createdAt_idx',
   },
 
+  // ── transactions: the rows one action wrote (demerger rollback) ───────────
+  {
+    collection: 'transactions',
+    keys: { corporateActionId: 1 },
+    name: 'transactions_corporateActionId_idx',
+  },
+
   // ── instrument_profiles (security master, PART 46) ────────────────────────
   { collection: 'instrument_profiles', keys: { isin: 1 }, name: 'instrument_profiles_isin_idx' },
 ];

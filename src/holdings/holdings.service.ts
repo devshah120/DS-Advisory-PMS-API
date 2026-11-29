@@ -4,6 +4,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { assertLedgerWritesAllowed } from '../corporate-actions/demerger-lock';
 import * as XLSX from 'xlsx';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { MarketService } from '../market/market.service';
@@ -297,6 +298,12 @@ export class HoldingsService {
     // writing a position (and its paired transaction) into that book.
     await this.assertOwnsClient(clientId, actor);
 
+    // Every trade path (Add Position, bulk import, contract notes) lands here,
+    // so this one check keeps them all out of a booked demerger's window.
+    await assertLedgerWritesAllowed(this.prisma, [
+      { ticker, type: quantity < 0 ? 'SELL' : 'BUY', date: tradeDate ? new Date(tradeDate) : new Date() },
+    ]);
+
     if (quantity === 0) {
       throw new BadRequestException('Quantity must be non-zero');
     }
@@ -579,6 +586,16 @@ export class HoldingsService {
     });
     if (!lot) throw new NotFoundException(`No lot with id ${lotId} on this position`);
 
+    await assertLedgerWritesAllowed(this.prisma, [
+      lot,
+      {
+        ticker: lot.ticker,
+        type: dto.side ?? lot.type,
+        date: dto.date ? new Date(dto.date) : lot.date,
+        corporateActionId: lot.corporateActionId,
+      },
+    ]);
+
     const side = dto.side ?? (lot.type as 'BUY' | 'SELL');
     const quantity = dto.quantity ?? Math.abs(lot.quantity ?? 0);
     const amount = dto.amount ?? Math.abs(lot.amount ?? 0);
@@ -621,6 +638,12 @@ export class HoldingsService {
     });
     if (!holding) throw new NotFoundException(`No holding with id ${holdingId}`);
 
+    const lot = await this.prisma.transaction.findFirst({
+      where: { id: lotId, clientId: holding.clientId, ticker: holding.ticker },
+      select: { ticker: true, type: true, date: true, corporateActionId: true },
+    });
+    if (lot) await assertLedgerWritesAllowed(this.prisma, [lot]);
+
     const { count } = await this.prisma.transaction.deleteMany({
       where: {
         id: lotId,
@@ -654,6 +677,10 @@ export class HoldingsService {
     if (quantity <= 0) {
       throw new BadRequestException('Quantity must be greater than zero');
     }
+
+    await assertLedgerWritesAllowed(this.prisma, [
+      { ticker: holding.ticker, type: side, date: dto.date ? new Date(dto.date) : new Date() },
+    ]);
 
     await this.prisma.transaction.create({
       data: {

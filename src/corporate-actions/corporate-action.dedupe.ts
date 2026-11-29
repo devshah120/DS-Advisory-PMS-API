@@ -386,4 +386,5 @@ export const ENTITLEMENT_TYPES: ReadonlySet<CorporateActionType> = new Set([
   'SPIN_OFF',
   'CASH_DISTRIBUTION',
   'RETURN_OF_CAPITAL',
+  'DEMERGER',
 ] as CorporateActionType[]);

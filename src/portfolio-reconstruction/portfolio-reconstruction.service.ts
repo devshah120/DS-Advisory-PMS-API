@@ -3,7 +3,13 @@ import { PrismaService } from '../common/prisma/prisma.service';
 import { BaselineService } from '../legacy-baseline/baseline.service';
 import { HistoricalPriceService } from '../historical-price/historical-price.service';
 import { allocationBy } from '../analytics/calculators/weights';
-import { JUN30_REBASE_DATE, isBulkImportClient, isImportArtifact } from '../analytics/calculators/flows';
+import {
+  JUN30_REBASE_DATE,
+  compareLedgerRows,
+  isBulkImportClient,
+  isImportArtifact,
+} from '../analytics/calculators/flows';
+import { isPreListing, loadPreListingWindows } from '../corporate-actions/demerger';
 import { Classification, PortfolioSnapshot, Position } from '../analytics/calculators/types';
 import { ReconstructedPortfolio, ReconstructedPosition } from './types';
 
@@ -217,15 +223,36 @@ export class PortfolioReconstructionService {
      * Mehta: ten real 1-July trades, an empty book). See isBulkImportClient.
      */
     const bulkImport = isBulkImportClient({ baselineDate: stored?.baselineDate });
-    const replayable = ledger.filter((t) => !isImportArtifact(t, bulkImport));
+    // Stable re-sort on top of the query's date order: only rows sharing an
+    // instant with a demerger's rows move (see sameInstantRank).
+    const replayable = ledger
+      .filter((t) => !isImportArtifact(t, bulkImport))
+      .sort(compareLedgerRows);
 
+    const lotBasis = new Map<string, { basis: number; from: WorkingPosition }>();
     for (const t of replayable) {
-      realizedGain += this.applyTransaction(positions, t, (delta) => (cash += delta));
+      realizedGain += this.applyTransaction(positions, t, (delta) => (cash += delta), lotBasis);
     }
 
     const open = [...positions.values()].filter((p) => p.quantity !== 0);
+
+    /**
+     * The pre-listing bridge. Between a demerger's record date and the day the
+     * resulting company lists, its shares are in the book but have no market
+     * price. Valuing them at zero (no price) would show the parent's ex-date
+     * drop as a loss of most of the position; Yahoo's only bar, from the
+     * listing day, must never be used for a date before it either. So until
+     * listing they are carried at their apportioned cost, and labelled
+     * 'unlisted' rather than 'missing', because this is a policy and not a
+     * gap. From the listing day on they are priced like anything else.
+     */
+    const unlistedWindows = await loadPreListingWindows(this.prisma);
+    const unlisted = new Set(
+      open.filter((p) => isPreListing(unlistedWindows, p.ticker, asOfDate)).map((p) => p.ticker),
+    );
+
     const closes = await this.prices.resolveCloses(
-      open.map((p) => p.ticker),
+      open.filter((p) => !unlisted.has(p.ticker)).map((p) => p.ticker),
       asOfDate,
     );
     const profiles = await this.profiles(clientId);
@@ -254,7 +281,7 @@ export class PortfolioReconstructionService {
         averageCost,
         closingPrice: price,
         priceDate: resolved?.priceDate ?? null,
-        priceStatus: resolved?.status ?? 'missing',
+        priceStatus: unlisted.has(p.ticker) ? 'unlisted' : (resolved?.status ?? 'missing'),
         marketValue,
         costBasisTotal: p.costBasisTotal,
         unrealizedGain: gain,
@@ -368,8 +395,19 @@ export class PortfolioReconstructionService {
    */
   private applyTransaction(
     positions: Map<string, WorkingPosition>,
-    t: { ticker: string | null; type: string; quantity: number | null; price: number | null; amount: number },
+    t: {
+      ticker: string | null;
+      type: string;
+      quantity: number | null;
+      price: number | null;
+      amount: number;
+      corporateActionId?: string | null;
+      costBasis?: number | null;
+      costFactor?: number | null;
+    },
     addCash: (delta: number) => void,
+    /** Basis each demerger's closing row removed in THIS replay, and from which position, by action id. */
+    lotBasis: Map<string, { basis: number; from: WorkingPosition }> = new Map(),
   ): number {
     switch (t.type) {
       case 'BUY': {
@@ -477,6 +515,61 @@ export class PortfolioReconstructionService {
             sector: 'Unclassified',
             industry: 'Unclassified',
             country: 'Unknown',
+          });
+        }
+        return 0;
+      }
+
+      case 'DEMERGER_COST_ADJUSTMENT':
+      case 'DEMERGER_ALLOTMENT': {
+        /**
+         * A demerger moves lots, and no cash. The closing row (negative) takes
+         * the parent's shares out with THIS replay's basis for them, which for
+         * a bulk-import client is the 30-June close, not the tax cost the row
+         * was written with. That figure is held per action, and each reopening
+         * and allotment row then receives its `costFactor` share of it. The
+         * factors sum to 1, so the scheme conserves this replay's total cost
+         * exactly, whatever basis it carries. A row with no factor, or whose
+         * closing row was not in this replay, falls back to its own costBasis.
+         */
+        if (!t.ticker || !t.quantity) return 0;
+        const key = t.corporateActionId ?? '';
+        const existing = positions.get(t.ticker);
+
+        if (t.quantity < 0) {
+          if (existing && existing.quantity > 0) {
+            const out = Math.min(-t.quantity, existing.quantity);
+            const removed = existing.costBasisTotal * (out / existing.quantity);
+            existing.quantity -= out;
+            existing.costBasisTotal -= removed;
+            if (existing.quantity <= 1e-9) {
+              existing.quantity = 0;
+              existing.costBasisTotal = 0;
+            }
+            lotBasis.set(key, { basis: (lotBasis.get(key)?.basis ?? 0) + removed, from: existing });
+          }
+          return 0;
+        }
+
+        const carried = lotBasis.get(key);
+        const basis =
+          carried !== undefined && t.costFactor != null
+            ? carried.basis * t.costFactor
+            : Math.abs(t.costBasis ?? 0);
+        if (existing) {
+          existing.quantity += t.quantity;
+          existing.costBasisTotal += basis;
+        } else {
+          // A renamed parent or a resulting company: it inherits the parent's
+          // currency and classification until the profile map supplies its own.
+          positions.set(t.ticker, {
+            ticker: t.ticker,
+            quantity: t.quantity,
+            costBasisTotal: basis,
+            currency: carried?.from.currency ?? 'USD',
+            sector: carried?.from.sector ?? 'Unclassified',
+            industry: carried?.from.industry ?? 'Unclassified',
+            country: carried?.from.country ?? 'Unknown',
           });
         }
         return 0;

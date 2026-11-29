@@ -1,4 +1,7 @@
 import { TransactionType } from '@prisma/client';
+import { compareLedgerRows } from '../analytics/calculators/flows';
+
+type LedgerOrderRow = Parameters<typeof compareLedgerRows>[0];
 
 /**
  * Below this, a position is closed rather than merely small.
@@ -27,8 +30,23 @@ export const SHARE_COUNT_ACTIONS: TransactionType[] = [
   'DELISTING_SETTLEMENT',
 ];
 
+/**
+ * Rows that move a LOT — shares AND their cost — without moving money: a
+ * demerger's legs. Unlike SHARE_COUNT_ACTIONS they carry basis (`costBasis`),
+ * so the replay cannot treat them as a bare quantity delta.
+ */
+export const LOT_TRANSFER_ACTIONS: TransactionType[] = [
+  'DEMERGER_COST_ADJUSTMENT',
+  'DEMERGER_ALLOTMENT',
+];
+
 /** Every row type that moves a position's quantity or cost. */
-export const POSITION_MOVING_TYPES: TransactionType[] = ['BUY', 'SELL', ...SHARE_COUNT_ACTIONS];
+export const POSITION_MOVING_TYPES: TransactionType[] = [
+  'BUY',
+  'SELL',
+  ...SHARE_COUNT_ACTIONS,
+  ...LOT_TRANSFER_ACTIONS,
+];
 
 /** Derived position figures. Cost basis is always averageCost * quantity. */
 export function derive(quantity: number, averageCost: number, currentPrice: number) {
@@ -53,13 +71,42 @@ export interface ReplayedPosition {
  * delta to the quantity and leave the cost basis whole.
  */
 export function replayLots(
-  lots: Array<{ type: TransactionType | string; quantity: number | null; amount: number | null }>,
+  lots: Array<{
+    type: TransactionType | string;
+    quantity: number | null;
+    amount: number | null;
+    date?: Date;
+    costBasis?: number | null;
+  }>,
 ): ReplayedPosition {
   let quantity = 0;
   let costBasis = 0;
   let realizedPnL = 0;
 
-  for (const lot of lots) {
+  // Callers pass rows date-ordered; a demerger's same-instant rows still need
+  // their closing row first. Stable, so every other row keeps its place.
+  const ordered = lots.every((l) => l.date)
+    ? [...lots].sort((a, b) => compareLedgerRows(a as LedgerOrderRow, b as LedgerOrderRow))
+    : lots;
+
+  for (const lot of ordered) {
+    if (LOT_TRANSFER_ACTIONS.includes(lot.type as TransactionType)) {
+      const delta = lot.quantity ?? 0;
+      if (delta > 0) {
+        // A lot arriving with its own apportioned cost. No cash, no gain.
+        quantity += delta;
+        costBasis += Math.abs(lot.costBasis ?? 0);
+      } else if (delta < 0) {
+        // The parent's lots leaving: their share of the running basis goes with
+        // them, and nothing is realised, because nothing was sold.
+        const out = Math.min(-delta, quantity);
+        const averageCost = quantity > 0 ? costBasis / quantity : 0;
+        quantity -= out;
+        costBasis -= averageCost * out;
+      }
+      continue;
+    }
+
     if (SHARE_COUNT_ACTIONS.includes(lot.type as TransactionType)) {
       // `quantity` is the signed delta here (see applyTransaction), so it is
       // applied as recorded, never through Math.abs.

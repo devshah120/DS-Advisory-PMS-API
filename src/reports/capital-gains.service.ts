@@ -100,7 +100,18 @@ export class CapitalGainsService {
     const rows = await this.prisma.transaction.findMany({
       where: { clientId },
       orderBy: { date: 'asc' },
-      select: { type: true, ticker: true, quantity: true, price: true, amount: true, date: true },
+      // costBasis/acquisitionDate: a demerger's lots carry their apportioned
+      // cost and ORIGINAL purchase date on these columns, not on amount/date.
+      select: {
+        type: true,
+        ticker: true,
+        quantity: true,
+        price: true,
+        amount: true,
+        date: true,
+        costBasis: true,
+        acquisitionDate: true,
+      },
     });
 
     const market = client.market as Market;
@@ -112,6 +123,8 @@ export class CapitalGainsService {
       price: r.price,
       amount: r.amount,
       date: r.date,
+      costBasis: r.costBasis,
+      acquisitionDate: r.acquisitionDate,
     }));
 
     // fmv31Jan2018 is not supplied: no 31-Jan-2018 price source is wired up yet,

@@ -14,7 +14,11 @@ export interface ReconstructedPosition {
    * which never recorded them.
    */
   priceDate?: string | null;
-  priceStatus?: PriceStatus | 'missing';
+  /**
+   * `unlisted`: a demerged company before its listing day, carried at its
+   * apportioned cost by policy (see the pre-listing bridge in reconstruct()).
+   */
+  priceStatus?: PriceStatus | 'missing' | 'unlisted';
   marketValue: number;
   costBasisTotal: number;
   unrealizedGain: number;

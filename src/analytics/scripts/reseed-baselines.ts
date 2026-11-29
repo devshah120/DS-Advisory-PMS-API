@@ -21,7 +21,7 @@
  *   npx ts-node -r tsconfig-paths/register src/analytics/scripts/reseed-baselines.ts
  */
 import { PrismaClient } from '@prisma/client';
-import { INCEPTION_DATE, isImportArtifact } from '../calculators/flows';
+import { INCEPTION_DATE, isImportArtifact, shareDelta } from '../calculators/flows';
 
 const prisma = new PrismaClient();
 
@@ -50,12 +50,7 @@ async function main() {
       if (!t.ticker || !t.quantity) continue;
       if (isImportArtifact(t)) continue;
 
-      const delta =
-        t.type === 'BUY' || t.type === 'SPLIT' || t.type === 'BONUS'
-          ? t.quantity
-          : t.type === 'SELL'
-            ? -t.quantity
-            : 0;
+      const delta = shareDelta(t);
 
       if (delta !== 0) {
         sharesAddedSince.set(t.ticker, (sharesAddedSince.get(t.ticker) ?? 0) + delta);

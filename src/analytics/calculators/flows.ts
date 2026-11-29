@@ -223,10 +223,47 @@ export function shareDelta(row: { type: string; quantity: number | null }): numb
     case 'MERGER':
     case 'ACQUISITION':
     case 'DELISTING_SETTLEMENT':
+    // Demerger legs: a signed delta like every other corporate-action row. The
+    // parent's closing row is negative and its reopening rows positive, so a
+    // demerger without a rename nets to zero on the parent, and one WITH a
+    // rename moves the shares from the old ticker to the new one.
+    case 'DEMERGER_COST_ADJUSTMENT':
+    case 'DEMERGER_ALLOTMENT':
       return row.quantity;
     default:
       return 0;
   }
+}
+
+/** Ledger row types that carry a lot between securities without moving cash. */
+export const LOT_TRANSFER_TYPES: ReadonlySet<string> = new Set([
+  'DEMERGER_COST_ADJUSTMENT',
+  'DEMERGER_ALLOTMENT',
+]);
+
+/**
+ * Order of rows that share one timestamp.
+ *
+ * A demerger writes its rows at a single instant, and the replays depend on
+ * their order: the parent's closing row must come before the rows that reopen
+ * and allot its lots, or a reopened lot is closed straight away. Both must
+ * come before any trade stamped at the same instant, because a trade on the
+ * record date is a trade in the post-demerger security.
+ *
+ * Every other row shares the last rank, so a stable sort keeps their existing
+ * order exactly as before. Only same-instant demerger rows move.
+ */
+export function sameInstantRank(row: { type: string; quantity: number | null }): number {
+  if (!LOT_TRANSFER_TYPES.has(row.type)) return 2;
+  return (row.quantity ?? 0) < 0 ? 0 : 1;
+}
+
+/** Date, then `sameInstantRank`. Use with a stable sort (Array.prototype.sort is). */
+export function compareLedgerRows(
+  a: { date: Date; type: string; quantity: number | null },
+  b: { date: Date; type: string; quantity: number | null },
+): number {
+  return a.date.getTime() - b.date.getTime() || sameInstantRank(a) - sameInstantRank(b);
 }
 
 /**
@@ -304,6 +341,79 @@ export function jun30Quantities<T extends RebaseLedgerEntry>(
     out.set(ticker, { quantity, averageCost: c && c.quantity > 0 ? c.cost / c.quantity : 0 });
   }
   return out;
+}
+
+/**
+ * The 30-June-based cost of every position a demerger created or re-based.
+ *
+ * `jun30Quantities` prices a position held on 30 June at that day's close. A
+ * demerger after that splits such a position across symbols that did not
+ * exist on 30 June (the resulting company, a renamed parent), so they would
+ * fall back to their TAX cost while the flow series still opens on the
+ * parent's 30-June value, and the Performance sheet's gain would no longer
+ * reconcile to its own flows. This replays the 30-June basis forward instead:
+ * each position opens at its 30-June value, real trades move it at their own
+ * cost (average-cost, as everywhere else on the sheet), and a demerger's rows
+ * re-spread the basis they close by `costFactor`, exactly as the
+ * reconstruction does.
+ *
+ * Returns only the tickers a demerger row opened or re-opened; every other
+ * position keeps the existing rebase.
+ */
+export function demergedJun30Basis<
+  T extends RebaseLedgerEntry & { corporateActionId?: string | null; costFactor?: number | null; costBasis?: number | null },
+>(
+  ledger: T[],
+  jun30: ReadonlyMap<string, { quantity: number; averageCost: number }>,
+  jun30Close: ReadonlyMap<string, number>,
+  isHouseBaseline = true,
+): Map<string, { quantity: number; costBasisTotal: number }> {
+  const rows = ledger.filter((r) => !isPreBaseline(r, isHouseBaseline)).sort(compareLedgerRows);
+  if (!rows.some((r) => LOT_TRANSFER_TYPES.has(r.type))) return new Map();
+
+  const book = new Map<string, { quantity: number; costBasisTotal: number }>();
+  for (const [ticker, pos] of jun30) {
+    const unit = jun30Close.get(ticker) ?? pos.averageCost;
+    book.set(ticker, { quantity: pos.quantity, costBasisTotal: unit * pos.quantity });
+  }
+
+  const closed = new Map<string, number>();
+  const touched = new Set<string>();
+
+  for (const r of rows) {
+    if (!r.ticker || !r.quantity) continue;
+    const pos = book.get(r.ticker) ?? { quantity: 0, costBasisTotal: 0 };
+
+    if (LOT_TRANSFER_TYPES.has(r.type)) {
+      const key = r.corporateActionId ?? '';
+      if (r.quantity < 0) {
+        const out = Math.min(-r.quantity, pos.quantity);
+        const removed = pos.quantity > 0 ? pos.costBasisTotal * (out / pos.quantity) : 0;
+        pos.quantity -= out;
+        pos.costBasisTotal -= removed;
+        closed.set(key, (closed.get(key) ?? 0) + removed);
+      } else {
+        const carried = closed.get(key);
+        pos.quantity += r.quantity;
+        pos.costBasisTotal +=
+          carried !== undefined && r.costFactor != null ? carried * r.costFactor : Math.abs(r.costBasis ?? 0);
+        touched.add(r.ticker);
+      }
+    } else if (r.type === 'BUY') {
+      pos.quantity += r.quantity;
+      pos.costBasisTotal += Math.abs(r.amount);
+    } else if (r.type === 'SELL' && pos.quantity > 0) {
+      const sold = Math.min(r.quantity, pos.quantity);
+      pos.costBasisTotal -= (pos.costBasisTotal / pos.quantity) * sold;
+      pos.quantity -= sold;
+    } else {
+      // A split or bonus moves the count and leaves the basis whole.
+      pos.quantity += shareDelta(r);
+    }
+    book.set(r.ticker, pos);
+  }
+
+  return new Map([...touched].map((t) => [t, book.get(t)!]));
 }
 
 export function rebaseLedgerToJun30<T extends RebaseLedgerEntry>(

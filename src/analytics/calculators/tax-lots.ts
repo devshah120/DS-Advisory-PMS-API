@@ -1,4 +1,5 @@
 import { Market } from '../../common/market-scope';
+import { LOT_TRANSFER_TYPES } from './flows';
 
 /**
  * FIFO tax-lot accounting — the engine behind the capital-gains report.
@@ -42,6 +43,13 @@ export interface LotLedgerRow {
   price: number | null;
   amount: number;
   date: Date;
+  /**
+   * Lot-transfer rows only (a demerger's legs — see LOT_TRANSFER_TYPES). The
+   * non-cash basis the row carries and the date its lot's holding period
+   * started. Absent on trades, which take both from `amount` and `date`.
+   */
+  costBasis?: number | null;
+  acquisitionDate?: Date | null;
 }
 
 /** An open (or partly consumed) parcel of shares, at one cost and one date. */
@@ -238,6 +246,16 @@ const SAME_DAY_RANK: Record<string, number> = {
 };
 
 /**
+ * A demerger's rows go first of all on their instant, closing row before the
+ * rows that reopen and allot — see `sameInstantRank` in flows.ts, which every
+ * other replay uses for the same reason.
+ */
+function lotRank(row: LotLedgerRow): number {
+  if (LOT_TRANSFER_TYPES.has(row.type)) return (row.quantity ?? 0) < 0 ? -2 : -1;
+  return SAME_DAY_RANK[row.type] ?? 9;
+}
+
+/**
  * Replay a ledger through FIFO lots.
  */
 export function replayLots(
@@ -249,7 +267,7 @@ export function replayLots(
   const sorted = [...ledger].sort((a, b) => {
     const byDate = a.date.getTime() - b.date.getTime();
     if (byDate !== 0) return byDate;
-    return (SAME_DAY_RANK[a.type] ?? 9) - (SAME_DAY_RANK[b.type] ?? 9);
+    return lotRank(a) - lotRank(b);
   });
 
   /** ticker → open lots, oldest first. FIFO consumes from the front. */
@@ -322,6 +340,45 @@ export function replayLots(
         unitCost: 0,
         acquiredOn: row.date,
         fromBonus: true,
+      });
+      continue;
+    }
+
+    /**
+     * A demerger moves lots without a sale. Its closing row takes the parent's
+     * pre-demerger lots out (oldest first, like a sale, but realising nothing:
+     * no consideration was received). Its reopening and allotment rows each
+     * put one lot back, at the cost apportioned to it and dated from the
+     * ORIGINAL purchase. The record date is when the shares appeared, not when
+     * the holding period began, and treating it as the start would turn every
+     * long-term lot into a short-term one.
+     */
+    if (LOT_TRANSFER_TYPES.has(row.type) && qty < 0) {
+      const lots = lotsFor(ticker);
+      let remaining = -qty;
+      while (remaining > 1e-9 && lots.length > 0) {
+        const taken = Math.min(remaining, lots[0].quantity);
+        lots[0].quantity -= taken;
+        remaining -= taken;
+        if (lots[0].quantity <= Math.max(1e-9, taken * 1e-12)) lots.shift();
+      }
+      continue;
+    }
+
+    if (LOT_TRANSFER_TYPES.has(row.type) && qty > 0) {
+      // Placed by ACQUISITION date, not appended: a carried-over lot bought in
+      // 2024 is older than a 2026 purchase already in the queue (an ex-date
+      // trade stamped at IST midnight replays just before the scheme's rows),
+      // and FIFO must sell it first.
+      const lots = lotsFor(ticker);
+      const acquiredOn = row.acquisitionDate ?? row.date;
+      const at = lots.findIndex((l) => l.acquiredOn.getTime() > acquiredOn.getTime());
+      lots.splice(at === -1 ? lots.length : at, 0, {
+        ticker,
+        quantity: qty,
+        unitCost: Math.abs(row.costBasis ?? 0) / qty,
+        acquiredOn,
+        fromBonus: false,
       });
       continue;
     }

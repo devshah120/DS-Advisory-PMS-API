@@ -109,6 +109,8 @@ describe('TransactionsService.update', () => {
     const prisma = {
       // An empty ledger replays to nothing, so no Holding sync is attempted.
       transaction: { updateMany, findUnique, findFirst, findMany: jest.fn().mockResolvedValue([]) },
+      // No booked demergers, so the demerger lock passes every write.
+      corporateAction: { findMany: jest.fn().mockResolvedValue([]) },
     } as unknown as PrismaService;
     return { service: new TransactionsService(prisma), updateMany, findUnique, findFirst };
   }
@@ -223,6 +225,7 @@ describe('TransactionsService — Holding sync', () => {
         }),
         findUnique: jest.fn(async ({ where }) => ledger.find((r) => r.id === where.id) ?? null),
       },
+      corporateAction: { findMany: jest.fn().mockResolvedValue([]) },
       holding: {
         findFirst: jest.fn(async ({ where }) =>
           holding && holding.clientId === where.clientId && holding.ticker === where.ticker ? holding : null,

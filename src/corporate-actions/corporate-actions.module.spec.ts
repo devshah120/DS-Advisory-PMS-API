@@ -94,6 +94,7 @@ describe('CorporateActionsModule (DI graph)', () => {
       'DELISTING',
       'CASH_DISTRIBUTION',
       'RETURN_OF_CAPITAL',
+      'DEMERGER',
     ] as const;
 
     for (const type of ALL_TYPES) {
