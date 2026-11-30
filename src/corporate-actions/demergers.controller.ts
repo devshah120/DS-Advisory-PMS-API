@@ -7,7 +7,10 @@
  * Booking, amending and rolling back are ADMIN-only: a demerger rewrites cost
  * basis and creates positions across every client in the firm (processing is
  * deliberately unscoped, see CorporateActionService.affectedHoldings), so it is
- * a firm-level trigger, not a manager's. Staff may read and preview.
+ * a firm-level trigger, not a manager's. Staff may read and preview, but every
+ * read is scoped to the caller's own clients: a scheme's ledger spans every
+ * manager's book, and listing it whole leaked other managers' client names
+ * and share counts into the Event Center.
  */
 import { Body, Controller, Get, Param, Post, Put, Query, Req, UseGuards } from '@nestjs/common';
 import { Role } from '@prisma/client';
@@ -34,21 +37,21 @@ export class DemergersController {
 
   @Get()
   @Roles(...STAFF)
-  list(@Query('market') market?: string) {
-    return this.demergers.list(market ? parseMarket(market) : undefined);
+  list(@Req() req: AuthedRequest, @Query('market') market?: string) {
+    return this.demergers.list(req.user, market ? parseMarket(market) : undefined);
   }
 
   @Get(':id')
   @Roles(...STAFF)
-  detail(@Param('id') id: string) {
-    return this.demergers.detail(id);
+  detail(@Req() req: AuthedRequest, @Param('id') id: string) {
+    return this.demergers.detail(id, req.user);
   }
 
   /** Dry run: findings and every client's lots, nothing written. */
   @Post('preview')
   @Roles(...STAFF)
-  preview(@Body() dto: DemergerDto) {
-    return this.demergers.preview(dto);
+  preview(@Req() req: AuthedRequest, @Body() dto: DemergerDto) {
+    return this.demergers.preview(dto, req.user);
   }
 
   @Post()

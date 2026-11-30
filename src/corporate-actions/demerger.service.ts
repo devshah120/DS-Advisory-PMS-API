@@ -8,7 +8,13 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { CorporateAction, Prisma } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
-import { Actor } from '../common/ownership-scope';
+import {
+  Actor,
+  clientWhere,
+  isFirmWide,
+  ownedWhere,
+  relatedClientWhere,
+} from '../common/ownership-scope';
 import { Market, normalizeSymbol } from '../common/market-scope';
 import { RequestContext } from './audit.service';
 import { fingerprintOf } from './corporate-action.dedupe';
@@ -89,15 +95,19 @@ export class DemergerService {
 
   /**
    * What executing would do, with nothing written: the validator's findings
-   * and every affected client's lots.
+   * and the lots of every affected client THIS ACTOR may see. The plan itself
+   * is firm-wide (a scheme applies to every holder), but a manager previewing
+   * it is shown only their own book's lines.
    */
-  async preview(dto: DemergerDto) {
+  async preview(dto: DemergerDto, actor: Actor) {
     const draft = this.draftRow(this.toAction(dto));
     const validation = await this.validator.validate(draft);
     const existing = await this.engine.previewIngest(this.toAction(dto));
     const valid = validation.valid && !existing;
 
-    const changes = valid ? await this.engine.planDraft(draft) : [];
+    const planned = valid ? await this.engine.planDraft(draft) : [];
+    const visible = await this.visibleClientIds(actor, planned.map((c) => c.impact.clientId));
+    const changes = visible ? planned.filter((c) => visible.has(c.impact.clientId)) : planned;
     return {
       valid,
       findings: [
@@ -185,20 +195,37 @@ export class DemergerService {
   async rollback(id: string, actor: Actor, reason?: string, request?: RequestContext) {
     await this.find(id);
     const result = await this.engine.rollback(id, actor, { reason, request });
-    return { ...result, demerger: await this.detail(id) };
+    return { ...result, demerger: await this.detail(id, actor) };
   }
 
-  /** Every demerger on record for a book, newest record date first, with each client's lots. */
-  async list(market?: Market) {
+  /**
+   * Every demerger on record for a book that this actor may see, newest record
+   * date first, with the lots of THEIR clients only.
+   *
+   * Processing is firm-wide, so one scheme's ledger holds every manager's
+   * clients. Reading it unscoped put another manager's client names and share
+   * counts in the Event Center row and its hover. A scoped actor therefore
+   * gets only their own clients' lines, and a scheme that touches none of
+   * their clients is left out entirely: see `visibleTo`.
+   */
+  async list(actor: Actor, market?: Market) {
     const actions = await this.prisma.corporateAction.findMany({
       where: { actionType: 'DEMERGER', ...(market ? { market } : {}) },
       orderBy: { effectiveDate: 'desc' },
     });
-    return Promise.all(actions.map((a) => this.describe(a)));
+    const described = await Promise.all(actions.map((a) => this.describe(a, actor)));
+    if (isFirmWide(actor)) return described;
+    const keep = await Promise.all(described.map((d) => this.visibleTo(actor, d)));
+    return described.filter((_, i) => keep[i]);
   }
 
-  async detail(id: string) {
-    return this.describe(await this.find(id));
+  /** One demerger, scoped like `list`. NotFound (never Forbidden) when it is not this actor's. */
+  async detail(id: string, actor: Actor) {
+    const described = await this.describe(await this.find(id), actor);
+    if (!isFirmWide(actor) && !(await this.visibleTo(actor, described))) {
+      throw new NotFoundException(`Demerger ${id} not found`);
+    }
+    return described;
   }
 
   // ── internals ─────────────────────────────────────────────────────────────
@@ -206,10 +233,10 @@ export class DemergerService {
   private async validateAndBook(id: string, actor: Actor, execute: boolean, request?: RequestContext) {
     const validation = await this.engine.validate(id, actor);
     if (!validation.valid) {
-      return { demerger: await this.detail(id), validation, processing: null, error: null };
+      return { demerger: await this.detail(id, actor), validation, processing: null, error: null };
     }
     if (!execute) {
-      return { demerger: await this.detail(id), validation, processing: null, error: null };
+      return { demerger: await this.detail(id, actor), validation, processing: null, error: null };
     }
 
     await this.engine.approve(id, actor, request);
@@ -222,7 +249,7 @@ export class DemergerService {
       // the reason; the scheduler retries it daily once the ledger is fixed.
       error = (e as Error).message;
     }
-    return { demerger: await this.detail(id), validation, processing, error };
+    return { demerger: await this.detail(id, actor), validation, processing, error };
   }
 
   private async find(id: string): Promise<CorporateAction> {
@@ -233,16 +260,61 @@ export class DemergerService {
     return action;
   }
 
-  private async describe(action: CorporateAction) {
+  /**
+   * Whether a scoped actor may see a scheme at all, given its already-scoped
+   * client lines.
+   *
+   * A booked scheme is visible when it touched one of their clients. Before
+   * booking there are no ledger lines for anyone, so the Event Center's usual
+   * rule decides: the actor's clients hold the parent, or it is on their
+   * watchlist. A booked scheme that touched none of their clients is another
+   * manager's business, even if they bought the name afterwards.
+   */
+  private async visibleTo(
+    actor: Actor,
+    d: { status: string; market: Market; parentSymbol: string; clients: unknown[] },
+  ): Promise<boolean> {
+    if (d.clients.length > 0) return true;
+    if (d.status === 'PROCESSED') return false;
+    const [held, watched] = await Promise.all([
+      this.prisma.holding.count({
+        where: {
+          ticker: d.parentSymbol,
+          quantity: { not: 0 },
+          client: { market: d.market, ...clientWhere(actor) },
+        },
+      }),
+      this.prisma.watchlist.count({
+        where: { ticker: d.parentSymbol, market: d.market, ...ownedWhere(actor) },
+      }),
+    ]);
+    return held + watched > 0;
+  }
+
+  /** The subset of `ids` this actor may see; null means firm-wide (all of them). */
+  private async visibleClientIds(actor: Actor, ids: string[]): Promise<Set<string> | null> {
+    if (isFirmWide(actor)) return null;
+    if (ids.length === 0) return new Set();
+    const rows = await this.prisma.client.findMany({
+      where: { id: { in: [...new Set(ids)] }, ...clientWhere(actor) },
+      select: { id: true },
+    });
+    return new Set(rows.map((r) => r.id));
+  }
+
+  private async describe(action: CorporateAction, actor: Actor) {
     const terms = demergerTermsOf(action);
+    // Both reads are scoped through the client relation: a firm-wide actor gets
+    // `{}` (every client), a manager only their own book.
+    const scope = relatedClientWhere(actor);
     const [ledger, rows] = await Promise.all([
       this.prisma.corporateActionLedger.findMany({
-        where: { corporateActionId: action.id },
+        where: { corporateActionId: action.id, ...scope },
         include: { client: { select: { name: true } } },
         orderBy: { createdAt: 'asc' },
       }),
       this.prisma.transaction.findMany({
-        where: { corporateActionId: action.id },
+        where: { corporateActionId: action.id, ...scope },
         orderBy: { createdAt: 'asc' },
         select: {
           clientId: true,
@@ -306,8 +378,10 @@ export class DemergerService {
       fractionPaymentDate: terms.fractionPaymentDate ? isoDay(terms.fractionPaymentDate) : null,
       sourceUrl: action.sourceUrl,
       processingDate: action.processingDate,
-      // The failure reason for a FAILED run, or the rollback note.
-      notes: action.notes,
+      // The failure reason for a FAILED run, or the rollback note. Admin-only:
+      // a FAILED run stores the engine's raw error, which can name the client
+      // it failed on, and only an admin can act on it anyway.
+      notes: isFirmWide(actor) ? action.notes : null,
       validation: (action.validationErrors ?? []) as unknown as ValidationFinding[],
       clients,
     };

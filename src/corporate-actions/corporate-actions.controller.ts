@@ -166,10 +166,16 @@ export class CorporateActionsController {
     return this.service.settings();
   }
 
-  /** Recent activity across every action — the audit feed. */
+  /**
+   * Recent activity across every action — the audit feed.
+   *
+   * Admin-only: entries are firm-wide and a failed run's entry carries the
+   * engine's raw error, which names the clients that blocked it. Scoping each
+   * entry is not possible after the fact, so managers do not read the feed.
+   */
   @Get('audit')
   @UseGuards(RolesGuard)
-  @Roles(...STAFF)
+  @Roles(Role.SUPER_ADMIN, Role.ADMIN)
   auditFeed(@Query('limit') limit?: string) {
     return this.audit.recent(limit ? Number(limit) : 100);
   }
@@ -184,13 +190,14 @@ export class CorporateActionsController {
   @Get(':id/preview')
   @UseGuards(RolesGuard)
   @Roles(...STAFF)
-  preview(@Param('id') id: string) {
-    return this.service.preview(id);
+  preview(@Req() req: AuthedRequest, @Param('id') id: string) {
+    return this.service.preview(id, req.user);
   }
 
+  /** One action's audit trail. Admin-only, for the reason on the feed above. */
   @Get(':id/audit')
   @UseGuards(RolesGuard)
-  @Roles(...STAFF)
+  @Roles(Role.SUPER_ADMIN, Role.ADMIN)
   auditFor(@Param('id') id: string) {
     return this.audit.history(id);
   }

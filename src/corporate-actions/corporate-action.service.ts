@@ -38,7 +38,7 @@ import {
   Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
-import { Actor, isFirmWide, relatedClientWhere } from '../common/ownership-scope';
+import { Actor, clientWhere, isFirmWide, relatedClientWhere } from '../common/ownership-scope';
 import { Market, marketForSymbol, normalizeSymbol } from '../common/market-scope';
 import { CorporateActionAuditService, RequestContext } from './audit.service';
 import {
@@ -552,8 +552,13 @@ export class CorporateActionService {
    * Runs the identical `plan()` the real processing run uses, so the preview
    * and the outcome cannot disagree — a preview computed by separate code is a
    * preview that eventually lies.
+   *
+   * The plan is firm-wide (an action applies to every holder), but what is
+   * RETURNED is scoped to the actor: a manager sees their own clients' impacts,
+   * totals and warnings only. The blocked-client warning names clients, so it
+   * is computed over the scoped set too.
    */
-  async preview(id: string): Promise<CorporateActionPreview> {
+  async preview(id: string, actor: Actor): Promise<CorporateActionPreview> {
     const action = await this.findOrThrow(id);
     const holdings = await this.affectedHoldings(action);
     const settings = await this.settings();
@@ -587,6 +592,15 @@ export class CorporateActionService {
       warnings.push(`No client currently holds ${action.symbol}; processing would affect nobody.`);
     }
 
+    if (!isFirmWide(actor) && changes.length > 0) {
+      const owned = await this.prisma.client.findMany({
+        where: { id: { in: [...new Set(changes.map((c) => c.impact.clientId))] }, ...clientWhere(actor) },
+        select: { id: true },
+      });
+      const visible = new Set(owned.map((c) => c.id));
+      changes = changes.filter((c) => visible.has(c.impact.clientId));
+    }
+
     const blocked = blockedClients(changes);
     if (blocked) {
       warnings.push(`${blocked} Processing will fail until each is fixed.`);
@@ -597,7 +611,7 @@ export class CorporateActionService {
     }
 
     const existingLedger = await this.prisma.corporateActionLedger.count({
-      where: { corporateActionId: id, status: 'APPLIED' },
+      where: { corporateActionId: id, status: 'APPLIED', ...relatedClientWhere(actor) },
     });
     if (existingLedger > 0) {
       warnings.push(
@@ -1683,6 +1697,9 @@ export class CorporateActionService {
       affectedShares: normalize(holdings.reduce((s, h) => s + h.quantity, 0)),
       processedClients: ledgerCount,
       sources: readSources(action.sources),
+      // A FAILED run stores the engine's raw error here, and the blocked-client
+      // error names every client that blocked it, across all managers' books.
+      notes: isFirmWide(actor) ? action.notes : null,
       /** True when this actor sees the whole firm, so the UI can say so. */
       firmWideView: isFirmWide(actor),
     };
@@ -1698,7 +1715,9 @@ export class CorporateActionService {
         include: { client: { select: { name: true } } },
         orderBy: { createdAt: 'asc' },
       }),
-      this.audit.history(id),
+      // Firm-wide entries whose failure reasons can name any manager's client,
+      // so the trail is for admins only (as on GET :id/audit).
+      isFirmWide(actor) ? this.audit.history(id) : Promise.resolve([]),
     ]);
 
     return { ...decorated, ledger, audit };

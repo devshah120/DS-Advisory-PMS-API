@@ -53,7 +53,7 @@ async function main() {
     const demergers = app.get(DemergerService);
     const prisma = app.get(PrismaService);
 
-    const preview = await demergers.preview(HEG);
+    const preview = await demergers.preview(HEG, ACTOR);
     console.log(`\nHEG demerger — ${apply ? 'APPLY' : 'dry run'}`);
     for (const f of preview.findings) console.log(`  ${f.severity.padEnd(7)} ${f.code}: ${f.message}`);
 
