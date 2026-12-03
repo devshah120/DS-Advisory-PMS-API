@@ -1,4 +1,12 @@
-import { Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  Optional,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { AmfiService } from './amfi/amfi.service';
+import { isMutualFundSymbol } from '../common/asset-class';
 import { FALLBACK_SYMBOLS, SymbolProfile, deriveTheme } from './symbol-fallback';
 import {
   Market,
@@ -11,7 +19,7 @@ import {
 export interface LookupResult extends SymbolProfile {
   theme: string;
   /** Where the classification came from, so the UI can flag guessed data. */
-  source: 'yahoo' | 'fallback';
+  source: 'yahoo' | 'fallback' | 'amfi';
   /** Which book this symbol trades in, derived from its suffix. */
   market: Market;
   /** The ticker without its exchange suffix — 'RELIANCE.NS' reads as 'RELIANCE'. */
@@ -161,6 +169,16 @@ export class MarketService {
   private static readonly SESSION_TTL_MS = 30 * 60 * 1000;
 
   /**
+   * Mutual funds (INF… ISINs) are priced from AMFI, not Yahoo. Optional so the
+   * specs that construct this service bare still can; Nest always injects it.
+   */
+  private readonly amfi: AmfiService;
+
+  constructor(@Optional() amfi?: AmfiService) {
+    this.amfi = amfi ?? new AmfiService();
+  }
+
+  /**
    * Resolves a ticker to its profile and live price.
    *
    * `market` is a hint for how to interpret a BARE ticker, not a filter: an
@@ -177,6 +195,13 @@ export class MarketService {
 
     const cached = this.cache.get(ticker);
     if (cached && cached.expiresAt > Date.now()) return cached.value;
+
+    if (isMutualFundSymbol(ticker)) {
+      const fund = await this.fromAmfi(ticker);
+      if (!fund) throw new NotFoundException(`No mutual fund with ISIN "${ticker}" in AMFI's NAV list`);
+      this.cache.set(ticker, { value: fund, expiresAt: Date.now() + MarketService.CACHE_TTL_MS });
+      return fund;
+    }
 
     let result = (await this.fromYahoo(ticker)) ?? this.fromFallback(ticker);
 
@@ -217,6 +242,18 @@ export class MarketService {
     const cacheKey = `${ticker}:${fromDate}`;
     const cached = this.historyCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) return cached.value;
+
+    if (isMutualFundSymbol(ticker)) {
+      const navs = await this.amfi.history(ticker, fromDate);
+      if (!navs?.length) throw new NotFoundException(`No NAV history found for "${ticker}"`);
+      // A fund has no splits: the NAV is both the continuous and the raw series.
+      const bars = navs.map((b) => ({ date: b.date, close: b.nav, rawClose: b.nav }));
+      this.historyCache.set(cacheKey, {
+        value: bars,
+        expiresAt: Date.now() + MarketService.HISTORY_CACHE_TTL_MS,
+      });
+      return bars;
+    }
 
     const emerge = EMERGE_SYMBOL.exec(ticker);
 
@@ -374,6 +411,8 @@ export class MarketService {
     const cached = this.dayChangeCache.get(ticker);
     if (cached && cached.expiresAt > Date.now()) return cached.value;
 
+    if (isMutualFundSymbol(ticker)) return this.fundDayChange(ticker);
+
     let data = await this.fetchJson(
       `${YAHOO}/v8/finance/chart/${encodeURIComponent(ticker)}?range=1d&interval=1d`
     );
@@ -437,12 +476,18 @@ export class MarketService {
     ].slice(0, MAX_MARKET_CAP_SYMBOLS);
 
     const out: Record<string, MarketCapQuote> = {};
-    const pending: string[] = [];
+    let pending: string[] = [];
     for (const symbol of symbols) {
       const cached = this.marketCapCache.get(symbol);
       if (cached && cached.expiresAt > Date.now()) out[symbol] = cached.value;
       else pending.push(symbol);
     }
+    // A fund has no market capitalisation; it is its own line in the size
+    // split, and Yahoo is not asked about it.
+    for (const symbol of pending.filter(isMutualFundSymbol)) {
+      out[symbol] = { marketCapInr: null, marketCap: null, currency: null, quoteType: 'MUTUALFUND' };
+    }
+    pending = pending.filter((s) => !isMutualFundSymbol(s));
     if (pending.length === 0) return out;
 
     const primary = await this.yahooQuotes(pending);
@@ -558,6 +603,48 @@ export class MarketService {
         `&crumb=${encodeURIComponent(session.crumb)}`,
       { Cookie: session.cookie },
     );
+  }
+
+  /** A fund's profile and latest NAV from AMFI's master, shaped like a quote. */
+  private async fromAmfi(isin: string): Promise<LookupResult | null> {
+    const scheme = await this.amfi.byIsin(isin);
+    if (!scheme) return null;
+    return {
+      ticker: isin,
+      company: scheme.name,
+      // One sector for the whole sleeve, so the sector table shows funds as a
+      // single line rather than scattering them across the stock taxonomy. The
+      // AMFI category ("Equity Scheme - Flexi Cap Fund") is the industry.
+      sector: 'Mutual Funds',
+      industry: scheme.category || 'Mutual Fund',
+      country: 'India',
+      exchange: 'AMFI',
+      currentPrice: scheme.nav ?? undefined,
+      currency: 'INR',
+      theme: scheme.amc,
+      source: 'amfi',
+      market: 'INDIA',
+      displayTicker: isin,
+    };
+  }
+
+  /** NAV move between the two latest published NAVs. */
+  private async fundDayChange(isin: string): Promise<DayChange | null> {
+    const from = new Date(Date.now() - 14 * 86_400_000).toISOString().slice(0, 10);
+    const bars = await this.amfi.history(isin, from).catch((): null => null);
+    if (!bars || bars.length < 2) return null;
+    const [prior, last] = bars.slice(-2);
+    if (!(prior.nav > 0)) return null;
+    const value: DayChange = {
+      currentPrice: last.nav,
+      priorClose: prior.nav,
+      changePercent: ((last.nav - prior.nav) / prior.nav) * 100,
+    };
+    this.dayChangeCache.set(isin, {
+      value,
+      expiresAt: Date.now() + MarketService.DAY_CHANGE_CACHE_TTL_MS,
+    });
+    return value;
   }
 
   private fromFallback(ticker: string): LookupResult | null {

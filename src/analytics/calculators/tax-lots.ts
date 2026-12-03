@@ -1,3 +1,4 @@
+import { isMutualFundSymbol } from '../../common/asset-class';
 import { Market } from '../../common/market-scope';
 import { LOT_TRANSFER_TYPES } from './flows';
 
@@ -259,8 +260,15 @@ export function classifyTerm(
   acquiredOn: Date,
   soldOn: Date,
   category: TaxCategory,
+  /**
+   * Mutual fund units held with the fund house are not listed, so outside
+   * equity-oriented funds they take the twenty-four months of any unlisted
+   * asset, where a listed gold or debt ETF takes twelve.
+   */
+  unlistedFund = false,
 ): Exclude<GainTerm, 'INTRADAY'> {
-  const threshold = addMonthsKey(istDayKey(acquiredOn), LONG_TERM_MONTHS[category]);
+  const months = unlistedFund && category !== 'EQUITY' ? 24 : LONG_TERM_MONTHS[category];
+  const threshold = addMonthsKey(istDayKey(acquiredOn), months);
   return istDayKey(soldOn) > threshold ? 'LONG' : 'SHORT';
 }
 
@@ -442,7 +450,7 @@ export function replayLots(
       term = 'SHORT';
       deemedShortTerm = true;
     } else {
-      term = classifyTerm(lot.acquiredOn, row.date, category);
+      term = classifyTerm(lot.acquiredOn, row.date, category, isMutualFundSymbol(ticker));
     }
 
     // s.112A grandfathering: Indian listed equity, long-term, on the right

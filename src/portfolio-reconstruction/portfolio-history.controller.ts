@@ -15,6 +15,8 @@ import { availablePeriods, resolvePeriod } from './periods';
 import { Market, parseMarket } from '../common/market-scope';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { Actor, assertCanAccessClient } from '../common/ownership-scope';
+import { parseAssetScope } from '../common/asset-class';
+import { AmfiService } from '../market/amfi/amfi.service';
 
 type AuthedRequest = { user: Actor };
 
@@ -32,6 +34,7 @@ export class PortfolioHistoryController {
     private performanceBaseline: PerformanceBaselineService,
     private insights: PerformanceInsightsService,
     private prisma: PrismaService,
+    private amfi: AmfiService,
   ) {}
 
   /**
@@ -93,7 +96,8 @@ export class PortfolioHistoryController {
   ) {
     await this.assertAccess(clientId, req.user);
     const parsed = this.parseDate(date);
-    return this.history.getPortfolioAsOf(clientId, parsed);
+    const portfolio = await this.history.getPortfolioAsOf(clientId, parsed);
+    return { ...portfolio, positions: await this.amfi.withFundNames(portfolio.positions, (p) => p.ticker) };
   }
 
   /**
@@ -135,6 +139,8 @@ export class PortfolioHistoryController {
     @Query('market') market?: string,
     /** Optional: compare against another benchmark in the client's book (not saved). */
     @Query('benchmark') benchmark?: string,
+    /** all | equity | mf — measure the whole book or one sleeve of it. */
+    @Query('scope') scope?: string,
   ) {
     await this.assertAccess(clientId, req.user);
 
@@ -155,7 +161,7 @@ export class PortfolioHistoryController {
       market: resolvedMarket,
       clientInception,
     });
-    return this.performanceBaseline.periodReturn(clientId, resolved, benchmark);
+    return this.performanceBaseline.periodReturn(clientId, resolved, benchmark, parseAssetScope(scope));
   }
 
   /**
@@ -169,6 +175,8 @@ export class PortfolioHistoryController {
     @Req() req: AuthedRequest,
     @Query('asOf') asOf?: string,
     @Query('benchmark') benchmark?: string,
+    /** all | equity | mf — measure the whole book or one sleeve of it. */
+    @Query('scope') scope?: string,
   ) {
     await this.assertAccess(clientId, req.user);
     const [market, clientInception] = await Promise.all([
@@ -181,6 +189,7 @@ export class PortfolioHistoryController {
       market,
       clientInception,
       benchmark,
+      parseAssetScope(scope),
     );
   }
 
@@ -196,6 +205,8 @@ export class PortfolioHistoryController {
     @Query('period') period?: string,
     @Query('from') from?: string,
     @Query('to') to?: string,
+    /** all | equity | mf — measure the whole book or one sleeve of it. */
+    @Query('scope') scope?: string,
   ) {
     await this.assertAccess(clientId, req.user);
     const from_ = from ? this.parseDate(from) : undefined;
@@ -209,7 +220,13 @@ export class PortfolioHistoryController {
       market,
       clientInception,
     });
-    return this.insights.clientAttribution(clientId, resolved);
+    const result = await this.insights.clientAttribution(clientId, resolved, parseAssetScope(scope));
+    return {
+      ...result,
+      rows: await this.amfi.withFundNames(result.rows, (r) => r.symbol),
+      top: await this.amfi.withFundNames(result.top, (r) => r.symbol),
+      bottom: await this.amfi.withFundNames(result.bottom, (r) => r.symbol),
+    };
   }
 
   private parseDate(raw: string): Date {

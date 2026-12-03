@@ -12,6 +12,8 @@ import {
 import { AccountingMethod, isBulkImportClient, valuedWindowFlows } from '../analytics/calculators/flows';
 import { ResolvedPeriod } from './periods';
 import { Market, benchmarksFor } from '../common/market-scope';
+import { AssetScope } from '../common/asset-class';
+import { scopeLedger, scopePortfolio } from './asset-scope';
 
 /**
  * Widened from the original four-value union to any code `resolvePeriod`
@@ -90,6 +92,8 @@ export interface PeriodReturn {
    * is the mandate's own and to offer making the comparison the default.
    */
   assignedBenchmarkCode: string | null;
+  /** Which sleeve was measured: the whole book, equities only, or funds only. */
+  scope: AssetScope;
 }
 
 /**
@@ -154,9 +158,9 @@ export class PerformanceBaselineService {
    * portfolio value, allocation weights, the household total — it simply has no
    * vote on return.
    */
-  async openingValue(clientId: string, periodStart: Date): Promise<number> {
+  async openingValue(clientId: string, periodStart: Date, scope: AssetScope = 'ALL'): Promise<number> {
     const portfolio = await this.history.getPortfolioAsOf(clientId, periodStart);
-    return portfolio.holdingsValue;
+    return scopePortfolio(portfolio, scope).holdingsValue;
   }
 
   /**
@@ -173,13 +177,18 @@ export class PerformanceBaselineService {
      * own book — an INR mandate cannot be measured against a dollar index.
      */
     benchmarkOverride?: string,
+    /**
+     * Measure one sleeve only: its securities' values and its own flows (see
+     * asset-scope.ts). 'ALL' is the whole book, unchanged.
+     */
+    scope: AssetScope = 'ALL',
   ): Promise<PeriodReturn> {
     const { from, to } = resolved;
 
     const [client, openingValue, closingPortfolio] = await Promise.all([
       this.prisma.client.findUnique({ where: { id: clientId } }),
-      this.openingValue(clientId, from),
-      this.history.getPortfolioAsOf(clientId, to),
+      this.openingValue(clientId, from, scope),
+      this.history.getPortfolioAsOf(clientId, to).then((p) => scopePortfolio(p, scope)),
     ]);
 
     const market = (client?.market ?? 'US') as Market;
@@ -205,7 +214,7 @@ export class PerformanceBaselineService {
      * left open here, so this fix must match it.
      */
     const method: AccountingMethod = 'TRANSACTIONAL';
-    const flows = await this.windowFlows(clientId, from, to, openingValue, closingValue, method);
+    const flows = await this.windowFlows(clientId, from, to, openingValue, closingValue, method, scope);
     // The client's own book decides the benchmark: an Indian mandate is measured
     // against the Nifty 50, not the S&P 500. Passing market here is what makes
     // the unset-benchmarkId case (every client seeded so far) resolve correctly.
@@ -289,6 +298,7 @@ export class PerformanceBaselineService {
           ? annualizedReturnPct - benchmark.xirr
           : null,
       assignedBenchmarkCode,
+      scope,
     };
   }
 
@@ -314,6 +324,7 @@ export class PerformanceBaselineService {
     openingValue: number,
     closingValue: number,
     method: AccountingMethod,
+    scope: AssetScope = 'ALL',
   ): Promise<CashFlow[]> {
     // Fetched from `from` with no upper bound: valuedWindowFlows applies the
     // valuation bounds, which reach past `to` (to the end of its day, or every
@@ -325,7 +336,7 @@ export class PerformanceBaselineService {
       }),
       this.isHouseBaseline(clientId),
     ]);
-    const interior = valuedWindowFlows(ledger, method, from, to, undefined, isHouseBaseline);
+    const interior = valuedWindowFlows(scopeLedger(ledger, scope), method, from, to, undefined, isHouseBaseline);
 
     return [
       { date: from, amount: -openingValue },

@@ -1,6 +1,8 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { Market } from '../common/market-scope';
+import { AssetScope } from '../common/asset-class';
+import { scopeLedger, scopePortfolio } from './asset-scope';
 import { Actor, assertOwns } from '../common/ownership-scope';
 import { isBulkImportClient, valuedWindowFlows } from '../analytics/calculators/flows';
 import { PortfolioHistoryService } from './portfolio-history.service';
@@ -92,9 +94,10 @@ export class PerformanceInsightsService {
     market: Market,
     clientInception: Date | undefined,
     benchmark?: string,
+    scope: AssetScope = 'ALL',
   ): Promise<PerformanceMatrix> {
     return this.matrix(asOf, market, clientInception, (w) =>
-      this.performanceBaseline.periodReturn(clientId, w, benchmark),
+      this.performanceBaseline.periodReturn(clientId, w, benchmark, scope),
     );
   }
 
@@ -105,9 +108,10 @@ export class PerformanceInsightsService {
     market: Market,
     householdInception: Date | undefined,
     benchmark?: string,
+    scope: AssetScope = 'ALL',
   ): Promise<PerformanceMatrix> {
     return this.matrix(asOf, market, householdInception, (w) =>
-      this.familyPerformance.periodReturn(familyId, w, actor, benchmark),
+      this.familyPerformance.periodReturn(familyId, w, actor, benchmark, scope),
     );
   }
 
@@ -191,8 +195,12 @@ export class PerformanceInsightsService {
 
   /* ── Attribution ────────────────────────────────────────────────────────── */
 
-  async clientAttribution(clientId: string, resolved: ResolvedPeriod): Promise<SecurityAttribution> {
-    const account = await this.account({ id: clientId }, resolved);
+  async clientAttribution(
+    clientId: string,
+    resolved: ResolvedPeriod,
+    scope: AssetScope = 'ALL',
+  ): Promise<SecurityAttribution> {
+    const account = await this.account({ id: clientId }, resolved, scope);
     return attributeSecurities({ from: resolved.from, to: resolved.to, accounts: [account] });
   }
 
@@ -200,6 +208,7 @@ export class PerformanceInsightsService {
     familyId: string,
     resolved: ResolvedPeriod,
     actor: Actor,
+    scope: AssetScope = 'ALL',
   ): Promise<SecurityAttribution> {
     const family = await this.prisma.family.findUnique({
       where: { id: familyId },
@@ -213,7 +222,7 @@ export class PerformanceInsightsService {
     assertOwns(actor, family, 'Family');
     if (!family) throw new NotFoundException(`Family ${familyId} not found`);
 
-    const accounts = await Promise.all(family.clients.map((c) => this.account(c, resolved)));
+    const accounts = await Promise.all(family.clients.map((c) => this.account(c, resolved, scope)));
     return attributeSecurities({ from: resolved.from, to: resolved.to, accounts });
   }
 
@@ -225,10 +234,11 @@ export class PerformanceInsightsService {
   private async account(
     member: { id: string; createdAt?: Date },
     { from, to }: ResolvedPeriod,
+    scope: AssetScope = 'ALL',
   ): Promise<AttributionAccount> {
-    const [opening, closing, ledger, baseline] = await Promise.all([
-      this.history.getPortfolioAsOf(member.id, from),
-      this.history.getPortfolioAsOf(member.id, to),
+    const [opening, closing, allRows, baseline] = await Promise.all([
+      this.history.getPortfolioAsOf(member.id, from).then((p) => scopePortfolio(p, scope)),
+      this.history.getPortfolioAsOf(member.id, to).then((p) => scopePortfolio(p, scope)),
       // No upper bound: valuedWindowFlows applies the valuation bounds.
       this.prisma.transaction.findMany({
         where: { clientId: member.id, date: { gt: from } },
@@ -241,6 +251,7 @@ export class PerformanceInsightsService {
       }),
     ]);
     const isHouseBaseline = isBulkImportClient({ baselineDate: baseline?.baselineDate });
+    const ledger = scopeLedger(allRows, scope);
 
     const entryDate = member.createdAt
       ? lateEntrantDate(

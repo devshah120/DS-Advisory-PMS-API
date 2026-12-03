@@ -14,6 +14,8 @@
  * uppercase form matches how the tickers and currency codes read.
  */
 
+import { isMutualFundSymbol } from './asset-class';
+
 export type Market = 'US' | 'INDIA';
 
 export const DEFAULT_MARKET: Market = 'US';
@@ -166,6 +168,8 @@ export function parseMarket(value: unknown): Market {
 export function marketForSymbol(symbol: string): Market {
   const s = symbol.trim().toUpperCase();
   if (INDIAN_INDEX_SYMBOLS.has(s)) return 'INDIA';
+  // A mutual fund is held under its INF… ISIN, which carries no suffix.
+  if (isMutualFundSymbol(s)) return 'INDIA';
   return MARKETS.INDIA.suffixes.some((suffix) => s.endsWith(suffix)) ? 'INDIA' : 'US';
 }
 
@@ -199,6 +203,9 @@ export function normalizeSymbol(rawTicker: string, market: Market): string {
   const ticker = rawTicker.trim().toUpperCase();
   if (!ticker) return ticker;
   if (ticker.startsWith('^') || ticker.includes('=')) return ticker;
+  // A fund ISIN is already canonical: suffixing it would make 'INF….NS', a
+  // symbol no price source knows.
+  if (isMutualFundSymbol(ticker)) return ticker;
 
   const def = MARKETS[market];
   if (!def.defaultSuffix) return ticker;

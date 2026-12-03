@@ -1,4 +1,6 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { fundDisplayName, isMutualFundSymbol } from '../common/asset-class';
+import { AmfiService } from '../market/amfi/amfi.service';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { PortfolioHistoryService } from '../portfolio-reconstruction/portfolio-history.service';
 import { FamilyPerformanceService } from '../portfolio-reconstruction/family-performance.service';
@@ -41,6 +43,7 @@ export class ReviewPackAnalysisService {
     private history: PortfolioHistoryService,
     private familyPerformance: FamilyPerformanceService,
     private benchmarkHistory: BenchmarkHistoryService,
+    @Optional() private amfi?: AmfiService,
   ) {}
 
   async analyse(
@@ -49,9 +52,33 @@ export class ReviewPackAnalysisService {
     resolved: ResolvedPeriod,
     actor: Actor,
   ): Promise<PortfolioAnalysis> {
-    return subjectType === 'family'
+    const analysis = await (subjectType === 'family'
       ? this.analyseFamily(subjectId, resolved, actor)
-      : this.analyseClient(subjectId, resolved, actor);
+      : this.analyseClient(subjectId, resolved, actor));
+    return this.nameFunds(analysis);
+  }
+
+  /**
+   * A mutual fund is held under its ISIN. The pack and its commentary are read
+   * by the client, so every row carrying one is relabelled with the scheme name
+   * once the arithmetic, which keys on the symbol, is finished.
+   */
+  private async nameFunds(analysis: PortfolioAnalysis): Promise<PortfolioAnalysis> {
+    if (!this.amfi) return analysis;
+    const label = async (value: unknown): Promise<unknown> => {
+      if (Array.isArray(value)) return Promise.all(value.map(label));
+      if (!value || typeof value !== 'object') return value;
+      const row = value as { symbol?: unknown };
+      if (typeof row.symbol !== 'string' || !isMutualFundSymbol(row.symbol)) return value;
+      const [named] = await this.amfi!.withFundNames([row as { symbol: string }], (r) => r.symbol);
+      if (!named.name) return value;
+      const { name, ...rest } = named;
+      return { ...rest, symbol: fundDisplayName(name), company: fundDisplayName(name) };
+    };
+    const entries = await Promise.all(
+      Object.entries(analysis).map(async ([k, v]): Promise<[string, unknown]> => [k, await label(v)]),
+    );
+    return Object.fromEntries(entries) as unknown as PortfolioAnalysis;
   }
 
   // ── CLIENT ──────────────────────────────────────────────────────────────

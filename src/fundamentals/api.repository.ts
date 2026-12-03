@@ -7,6 +7,7 @@ import { IndustryComparisonResult } from './scoring/industry-comparison.engine';
 import { Explanation } from './scoring/explanation.engine';
 import { Actor, ownedWhere, relatedClientWhere } from '../common/ownership-scope';
 
+import { isMutualFundSymbol } from '../common/asset-class';
 /**
  * The only class in the Fundamentals Engine that touches Prisma. Every other
  * service (FundamentalService, ScoringEngine, IndustryComparisonEngine,
@@ -73,7 +74,8 @@ export class ApiRepository {
     const symbols = new Set<string>(
       [...holdings, ...watchlist]
         .map((row) => row.ticker?.trim().toUpperCase())
-        .filter((t): t is string => !!t),
+        // A fund has no company fundamentals to score.
+        .filter((t): t is string => !!t && !isMutualFundSymbol(t)),
     );
     return [...symbols];
   }

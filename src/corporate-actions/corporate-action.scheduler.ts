@@ -40,6 +40,7 @@ import {
 } from './providers/corporate-action-provider.interface';
 import { CORPORATE_ACTION_PROVIDERS } from './providers/corporate-actions.tokens';
 
+import { isMutualFundSymbol } from '../common/asset-class';
 export interface SweepResult {
   fetched: number;
   created: number;
@@ -366,7 +367,10 @@ export class CorporateActionScheduler {
     for (const h of holdings) if (h.ticker) symbols.add(h.ticker.toUpperCase());
     for (const w of watchlist) if (w.ticker) symbols.add(w.ticker.toUpperCase());
 
-    return [...symbols];
+    // Mutual funds have no listed corporate actions (a scheme merger reaches
+    // the ledger as a switch on the statement), and every provider would only
+    // spend a request failing to find an ISIN.
+    return [...symbols].filter((s) => !isMutualFundSymbol(s));
   }
 }
 

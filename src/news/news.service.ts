@@ -13,6 +13,7 @@ import { YahooNewsProvider } from './providers/yahoo-news.provider';
 import { BseFilingsProvider } from './providers/bse-filings.provider';
 import { GoogleNewsProvider } from './providers/google-news.provider';
 
+import { isMutualFundSymbol } from '../common/asset-class';
 /** One story as the News Center renders it. */
 export interface NewsFeedItem {
   id: string;
@@ -207,7 +208,9 @@ export class NewsService {
     // Client ids per ticker, so several lots of one name count their owner once.
     const clientsByTicker = new Map<string, Set<string>>();
 
-    for (const h of holdings.filter((h) => Math.abs(h.quantity) > 1e-9)) {
+    // A fund's ISIN is no news query; its scheme name matches market commentary
+    // about the whole category, not news about the holding.
+    for (const h of holdings.filter((h) => Math.abs(h.quantity) > 1e-9 && !isMutualFundSymbol(h.ticker))) {
       const clients = clientsByTicker.get(h.ticker) ?? new Set<string>();
       clients.add(h.clientId);
       clientsByTicker.set(h.ticker, clients);

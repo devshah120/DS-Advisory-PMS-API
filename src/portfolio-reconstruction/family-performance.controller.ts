@@ -15,6 +15,8 @@ import { availablePeriods, resolvePeriod } from './periods';
 import { Market, parseMarket } from '../common/market-scope';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { Actor, assertOwns } from '../common/ownership-scope';
+import { parseAssetScope } from '../common/asset-class';
+import { AmfiService } from '../market/amfi/amfi.service';
 
 type AuthedRequest = { user: Actor };
 
@@ -34,6 +36,7 @@ export class FamilyPerformanceController {
     private familyPerformance: FamilyPerformanceService,
     private insights: PerformanceInsightsService,
     private prisma: PrismaService,
+    private amfi: AmfiService,
   ) {}
 
   /**
@@ -109,6 +112,8 @@ export class FamilyPerformanceController {
     @Query('market') market?: string,
     /** Optional: compare against another benchmark in the family's book (not saved). */
     @Query('benchmark') benchmark?: string,
+    /** all | equity | mf — measure the whole book or one sleeve of it. */
+    @Query('scope') scope?: string,
   ) {
     const [resolvedMarket, householdInception] = await Promise.all([
       this.marketFor(familyId, req.user, market),
@@ -127,7 +132,7 @@ export class FamilyPerformanceController {
       market: resolvedMarket,
       clientInception: householdInception,
     });
-    return this.familyPerformance.periodReturn(familyId, resolved, req.user, benchmark);
+    return this.familyPerformance.periodReturn(familyId, resolved, req.user, benchmark, parseAssetScope(scope));
   }
 
   /** The household's multi-period matrix to `?asOf=` (default today). See the client route. */
@@ -137,6 +142,8 @@ export class FamilyPerformanceController {
     @Req() req: AuthedRequest,
     @Query('asOf') asOf?: string,
     @Query('benchmark') benchmark?: string,
+    /** all | equity | mf — measure the whole book or one sleeve of it. */
+    @Query('scope') scope?: string,
   ) {
     const [market, householdInception] = await Promise.all([
       this.marketFor(familyId, req.user),
@@ -149,6 +156,7 @@ export class FamilyPerformanceController {
       market,
       householdInception,
       benchmark,
+      parseAssetScope(scope),
     );
   }
 
@@ -160,6 +168,8 @@ export class FamilyPerformanceController {
     @Query('period') period?: string,
     @Query('from') from?: string,
     @Query('to') to?: string,
+    /** all | equity | mf — measure the whole book or one sleeve of it. */
+    @Query('scope') scope?: string,
   ) {
     const [market, householdInception] = await Promise.all([
       this.marketFor(familyId, req.user),
@@ -172,7 +182,13 @@ export class FamilyPerformanceController {
       market,
       clientInception: householdInception,
     });
-    return this.insights.familyAttribution(familyId, resolved, req.user);
+    const result = await this.insights.familyAttribution(familyId, resolved, req.user, parseAssetScope(scope));
+    return {
+      ...result,
+      rows: await this.amfi.withFundNames(result.rows, (r) => r.symbol),
+      top: await this.amfi.withFundNames(result.top, (r) => r.symbol),
+      bottom: await this.amfi.withFundNames(result.bottom, (r) => r.symbol),
+    };
   }
 
   private parseDate(raw: string): Date {

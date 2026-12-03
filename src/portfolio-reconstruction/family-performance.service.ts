@@ -10,6 +10,8 @@ import {
   xirr,
 } from '../analytics/calculators/xirr';
 import { AccountingMethod, isBulkImportClient, valuedWindowFlows } from '../analytics/calculators/flows';
+import { AssetScope } from '../common/asset-class';
+import { scopeLedger, scopePortfolio } from './asset-scope';
 import { ResolvedPeriod } from './periods';
 import { Market, benchmarksFor, currencyForMarket } from '../common/market-scope';
 import { Actor, assertOwns } from '../common/ownership-scope';
@@ -197,6 +199,8 @@ export class FamilyPerformanceService {
     actor: Actor,
     /** Compare against this code for this request only. Must be in the family's book. */
     benchmarkOverride?: string,
+    /** One sleeve only (see asset-scope.ts); 'ALL' is the whole household. */
+    scope: AssetScope = 'ALL',
   ): Promise<FamilyPeriodReturn> {
     const family = await this.prisma.family.findUnique({
       where: { id: familyId },
@@ -251,9 +255,9 @@ export class FamilyPerformanceService {
         // household view than on their own Performance page.
         const method: AccountingMethod = 'TRANSACTIONAL';
         const [openPortfolio, closePortfolio, flows] = await Promise.all([
-          this.history.getPortfolioAsOf(c.id, from),
-          this.history.getPortfolioAsOf(c.id, to),
-          this.memberFlows(c.id, from, to, method),
+          this.history.getPortfolioAsOf(c.id, from).then((p) => scopePortfolio(p, scope)),
+          this.history.getPortfolioAsOf(c.id, to).then((p) => scopePortfolio(p, scope)),
+          this.memberFlows(c.id, from, to, method, scope),
         ]);
         return {
           client: c,
@@ -422,6 +426,7 @@ export class FamilyPerformanceService {
     from: Date,
     to: Date,
     method: AccountingMethod,
+    scope: AssetScope = 'ALL',
   ): Promise<CashFlow[]> {
     const [rows, baseline] = await Promise.all([
       // No upper bound: valuedWindowFlows applies the valuation bounds, which
@@ -443,7 +448,7 @@ export class FamilyPerformanceService {
     // isBulkImportClient.
     const isHouseBaseline = isBulkImportClient({ baselineDate: baseline?.baselineDate });
 
-    return valuedWindowFlows(rows, method, from, to, undefined, isHouseBaseline);
+    return valuedWindowFlows(scopeLedger(rows, scope), method, from, to, undefined, isHouseBaseline);
   }
 
   /**

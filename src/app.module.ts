@@ -7,6 +7,7 @@ import { UsersModule } from './users/users.module';
 import { ClientsModule } from './clients/clients.module';
 import { FamiliesModule } from './families/families.module';
 import { HoldingsModule } from './holdings/holdings.module';
+import { MutualFundImportModule } from './imports/mutual-funds/mutual-fund-import.module';
 import { TransactionsModule } from './transactions/transactions.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { ResearchModule } from './research/research.module';
@@ -36,6 +37,7 @@ import { ReconciliationModule } from './reconciliation/reconciliation.module';
     ClientsModule,
     FamiliesModule,
     HoldingsModule,
+    MutualFundImportModule,
     TransactionsModule,
     DashboardModule,
     ResearchModule,

@@ -14,6 +14,7 @@ import { formatRatioLabel } from '../corporate-actions/ratio';
 // IST midnight (18:30Z the evening before) lands on its intended day.
 import { tradeDay } from '../corporate-actions/dividend-entitlement';
 
+import { isMutualFundSymbol } from '../common/asset-class';
 /**
  * A row's status badge.
  *
@@ -476,7 +477,9 @@ export class PortfolioEventsService {
 
     const byTicker = new Map<string, TrackedTicker>();
 
-    for (const h of stored.filter((h) => Math.abs(h.quantity) > 1e-9)) {
+    // Funds have no earnings dates or corporate events on Yahoo; asking about
+    // an ISIN only spends a request.
+    for (const h of stored.filter((h) => Math.abs(h.quantity) > 1e-9 && !isMutualFundSymbol(h.ticker))) {
       const entry = byTicker.get(h.ticker) ?? { company: h.company, holders: new Map() };
       // A client can hold the same ticker across several lots; the entitlement
       // is on the combined position, so quantities accumulate per client rather

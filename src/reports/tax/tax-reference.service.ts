@@ -3,6 +3,8 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { Actor } from '../../common/ownership-scope';
 import { Market, marketForSymbol } from '../../common/market-scope';
 import { IsinResolverService } from '../../holdings/contract-note/isin-resolver.service';
+import { isMutualFundSymbol } from '../../common/asset-class';
+import { AmfiService } from '../../market/amfi/amfi.service';
 import { TaxCategory, defaultTaxCategory } from '../../analytics/calculators/tax-lots';
 
 /**
@@ -16,6 +18,7 @@ import { TaxCategory, defaultTaxCategory } from '../../analytics/calculators/tax
  *    symbol with its ISIN, its name, and for ETFs the underlying class. That
  *    class is what separates a Nifty ETF (s.112A) from a gold or liquid ETF
  *    (not s.112A). InstrumentProfile has no Indian rows, so it cannot do this.
+ *  • Mutual funds — AMFI's scheme category (the symbol is already the ISIN).
  *  • US — InstrumentProfile, which carries company and ISIN for the US book.
  *  • Names fall back to the Holding row and finally to the bare ticker; a
  *    sold-out position has no Holding left, which is why the masters come first.
@@ -30,7 +33,8 @@ export interface InstrumentInfo {
   taxCategory: TaxCategory;
   /**
    * False when the category was inferred from the name because NSE's masters
-   * were unreachable or do not list the symbol.
+   * were unreachable or do not list the symbol, or when a fund's SEBI category
+   * does not settle how much equity it holds (see categoryForFund).
    */
   classified: boolean;
 }
@@ -62,6 +66,48 @@ export function categoryForEtfUnderlying(underlying: string | null): TaxCategory
   return 'NON_EQUITY';
 }
 
+/**
+ * AMFI's scheme category → the tax category, and whether that is certain.
+ *
+ * A fund is equity-oriented (s.112A) when at least 65% of it is in Indian
+ * listed equity, and a specified fund (s.50AA) when more than 65% is in debt.
+ * SEBI's category fixes that for most schemes. Where it only fixes a range —
+ * balanced advantage, multi asset, retirement, children's, life cycle — the
+ * usual treatment is returned with `certain: false`, so the report asks for the
+ * scheme document to be checked rather than presenting a guess as fact.
+ */
+export function categoryForFund(
+  category: string,
+  name: string,
+): { taxCategory: TaxCategory; certain: boolean } {
+  const c = category.toLowerCase();
+  const sure = (taxCategory: TaxCategory) => ({ taxCategory, certain: true });
+  const likely = (taxCategory: TaxCategory) => ({ taxCategory, certain: false });
+
+  // Funds of funds first: their names carry every other word below.
+  if (/overseas/.test(c)) return sure('NON_EQUITY');
+  if (/fund of funds|\bfof\b/.test(c)) {
+    return DEBT_WORDS.test(name) ? likely('SPECIFIED_MF') : likely('NON_EQUITY');
+  }
+  if (/gold|silver/.test(c)) return sure('NON_EQUITY');
+
+  if (/arbitrage|equity savings|aggressive hybrid/.test(c)) return sure('EQUITY');
+  if (/conservative hybrid/.test(c)) return sure('SPECIFIED_MF');
+  if (/balanced hybrid/.test(c)) return sure('NON_EQUITY');
+  if (/balanced advantage|dynamic asset allocation/.test(c)) return likely('EQUITY');
+  if (/multi asset|hybrid/.test(c)) return likely('NON_EQUITY');
+
+  if (/debt|income|gilt|liquid|money market|fixed term/.test(c)) return sure('SPECIFIED_MF');
+  if (/index funds/.test(c) && !/equity/.test(c)) {
+    if (DEBT_WORDS.test(name)) return sure('SPECIFIED_MF');
+    return COMMODITY_OR_GLOBAL.test(name) ? sure('NON_EQUITY') : sure('EQUITY');
+  }
+  // An index fund on a foreign index sits under AMFI's equity heading but holds no Indian equity.
+  if (/index funds/.test(c) && COMMODITY_OR_GLOBAL.test(name)) return sure('NON_EQUITY');
+  if (/equity|elss|growth/.test(c)) return sure('EQUITY');
+  return likely('EQUITY');
+}
+
 const bareTicker = (symbol: string) => symbol.replace(/(-[A-Z]{2})?\.(NS|BO)$/i, '');
 
 @Injectable()
@@ -71,6 +117,7 @@ export class TaxReferenceService {
   constructor(
     private prisma: PrismaService,
     private isins: IsinResolverService,
+    private amfi: AmfiService,
   ) {}
 
   /** ISIN, name and tax category for every symbol, in the client's book. */
@@ -94,7 +141,7 @@ export class TaxReferenceService {
     for (const h of holdings) if (h.company && !holdingName.has(h.ticker)) holdingName.set(h.ticker, h.company);
 
     let nse = new Map<string, { isin: string; name: string; etfUnderlying: string | null }>();
-    const indian = unique.filter((s) => marketForSymbol(s) === 'INDIA');
+    const indian = unique.filter((s) => marketForSymbol(s) === 'INDIA' && !isMutualFundSymbol(s));
     if (indian.length > 0) {
       try {
         nse = await this.isins.describe(indian);
@@ -104,6 +151,13 @@ export class TaxReferenceService {
     }
 
     for (const symbol of unique) {
+      if (isMutualFundSymbol(symbol)) {
+        const scheme = await this.amfi.byIsin(symbol).catch((): null => null);
+        const name = scheme?.name ?? holdingName.get(symbol) ?? symbol;
+        const { taxCategory, certain } = categoryForFund(scheme?.category ?? '', name);
+        out.set(symbol, { isin: symbol, name, taxCategory, classified: certain && !!scheme });
+        continue;
+      }
       const profile = profileBy.get(symbol);
       const fromNse = nse.get(symbol);
       const name =
