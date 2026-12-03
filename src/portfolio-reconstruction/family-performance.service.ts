@@ -130,6 +130,26 @@ export interface FamilyPeriodReturn {
 }
 
 /**
+ * The date a member joined the household mid-window, or null when it did not.
+ *
+ * An account with nothing at the window's open but something at its close, and
+ * no flow inside the window to explain it, joined mid-window: its balance
+ * arrived as capital rather than as return. `createdAt` dates the arrival when
+ * it falls inside the window. Exported so the household's security attribution
+ * books the same arrival on the same date and its gains still sum to the
+ * household's.
+ */
+export function lateEntrantDate(
+  m: { openingValue: number; closingValue: number; flows: ReadonlyArray<unknown>; createdAt?: Date | null },
+  from: Date,
+  to: Date,
+): Date | null {
+  if (m.openingValue > 0 || m.closingValue <= 0 || m.flows.length > 0) return null;
+  const created = m.createdAt;
+  return created && created > from && created < to ? created : null;
+}
+
+/**
  * Performance for a FAMILY, computed as though the household were one account.
  *
  * The decision that governs everything here: the household return is solved
@@ -269,14 +289,9 @@ export class FamilyPerformanceService {
      */
     const lateEntrants: FamilyPeriodReturn['lateEntrants'] = [];
     for (const m of measured) {
-      if (m.openingValue > 0 || m.closingValue <= 0 || m.flows.length > 0) continue;
-      const created = m.client.createdAt;
-      if (created && created > from && created < to) {
-        lateEntrants.push({
-          clientId: m.client.id,
-          clientName: m.client.name,
-          entryDate: created,
-        });
+      const entryDate = lateEntrantDate({ ...m, createdAt: m.client.createdAt }, from, to);
+      if (entryDate) {
+        lateEntrants.push({ clientId: m.client.id, clientName: m.client.name, entryDate });
       }
     }
 

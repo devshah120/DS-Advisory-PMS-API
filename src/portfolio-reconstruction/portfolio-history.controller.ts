@@ -10,6 +10,7 @@ import {
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { PortfolioHistoryService } from './portfolio-history.service';
 import { PerformanceBaselineService, PerformancePeriod } from './performance-baseline.service';
+import { PerformanceInsightsService } from './performance-insights.service';
 import { availablePeriods, resolvePeriod } from './periods';
 import { Market, parseMarket } from '../common/market-scope';
 import { PrismaService } from '../common/prisma/prisma.service';
@@ -29,6 +30,7 @@ export class PortfolioHistoryController {
   constructor(
     private history: PortfolioHistoryService,
     private performanceBaseline: PerformanceBaselineService,
+    private insights: PerformanceInsightsService,
     private prisma: PrismaService,
   ) {}
 
@@ -154,6 +156,60 @@ export class PortfolioHistoryController {
       clientInception,
     });
     return this.performanceBaseline.periodReturn(clientId, resolved, benchmark);
+  }
+
+  /**
+   * The multi-period matrix (1M, 3M, 6M, FYTD/YTD, 1Y, 3Y, since inception) to
+   * `?asOf=` (default today), against `?benchmark=` or the client's own index.
+   * Horizons that reach back before inception come back `available: false`.
+   */
+  @Get('matrix')
+  async matrix(
+    @Param('clientId') clientId: string,
+    @Req() req: AuthedRequest,
+    @Query('asOf') asOf?: string,
+    @Query('benchmark') benchmark?: string,
+  ) {
+    await this.assertAccess(clientId, req.user);
+    const [market, clientInception] = await Promise.all([
+      this.marketFor(clientId),
+      this.clientInceptionFor(clientId),
+    ]);
+    return this.insights.clientMatrix(
+      clientId,
+      asOf ? this.parseDate(asOf) : new Date(),
+      market,
+      clientInception,
+      benchmark,
+    );
+  }
+
+  /**
+   * Security-level attribution over the same window `return` measures:
+   * ?period=… or ?from=&to=. Every security's net gain and its contribution to
+   * the book, reconciling to the window's Net Gain.
+   */
+  @Get('attribution')
+  async attribution(
+    @Param('clientId') clientId: string,
+    @Req() req: AuthedRequest,
+    @Query('period') period?: string,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+  ) {
+    await this.assertAccess(clientId, req.user);
+    const from_ = from ? this.parseDate(from) : undefined;
+    const [market, clientInception] = await Promise.all([
+      this.marketFor(clientId),
+      this.clientInceptionFor(clientId),
+    ]);
+    const resolved = resolvePeriod(period ?? (from_ ? 'CUSTOM' : 'INCEPTION'), {
+      from: from_,
+      to: to ? this.parseDate(to) : undefined,
+      market,
+      clientInception,
+    });
+    return this.insights.clientAttribution(clientId, resolved);
   }
 
   private parseDate(raw: string): Date {

@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { FamilyPerformanceService } from './family-performance.service';
+import { PerformanceInsightsService } from './performance-insights.service';
 import { availablePeriods, resolvePeriod } from './periods';
 import { Market, parseMarket } from '../common/market-scope';
 import { PrismaService } from '../common/prisma/prisma.service';
@@ -31,6 +32,7 @@ type AuthedRequest = { user: Actor };
 export class FamilyPerformanceController {
   constructor(
     private familyPerformance: FamilyPerformanceService,
+    private insights: PerformanceInsightsService,
     private prisma: PrismaService,
   ) {}
 
@@ -126,6 +128,51 @@ export class FamilyPerformanceController {
       clientInception: householdInception,
     });
     return this.familyPerformance.periodReturn(familyId, resolved, req.user, benchmark);
+  }
+
+  /** The household's multi-period matrix to `?asOf=` (default today). See the client route. */
+  @Get('matrix')
+  async matrix(
+    @Param('familyId') familyId: string,
+    @Req() req: AuthedRequest,
+    @Query('asOf') asOf?: string,
+    @Query('benchmark') benchmark?: string,
+  ) {
+    const [market, householdInception] = await Promise.all([
+      this.marketFor(familyId, req.user),
+      this.householdInceptionFor(familyId),
+    ]);
+    return this.insights.familyMatrix(
+      familyId,
+      req.user,
+      asOf ? this.parseDate(asOf) : new Date(),
+      market,
+      householdInception,
+      benchmark,
+    );
+  }
+
+  /** Security-level attribution for the household, merged by symbol across members. */
+  @Get('attribution')
+  async attribution(
+    @Param('familyId') familyId: string,
+    @Req() req: AuthedRequest,
+    @Query('period') period?: string,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+  ) {
+    const [market, householdInception] = await Promise.all([
+      this.marketFor(familyId, req.user),
+      this.householdInceptionFor(familyId),
+    ]);
+    const from_ = from ? this.parseDate(from) : undefined;
+    const resolved = resolvePeriod(period ?? (from_ ? 'CUSTOM' : 'INCEPTION'), {
+      from: from_,
+      to: to ? this.parseDate(to) : undefined,
+      market,
+      clientInception: householdInception,
+    });
+    return this.insights.familyAttribution(familyId, resolved, req.user);
   }
 
   private parseDate(raw: string): Date {

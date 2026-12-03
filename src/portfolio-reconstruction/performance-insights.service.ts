@@ -1,0 +1,268 @@
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { PrismaService } from '../common/prisma/prisma.service';
+import { Market } from '../common/market-scope';
+import { Actor, assertOwns } from '../common/ownership-scope';
+import { isBulkImportClient, valuedWindowFlows } from '../analytics/calculators/flows';
+import { PortfolioHistoryService } from './portfolio-history.service';
+import { PerformanceBaselineService, PeriodReturn } from './performance-baseline.service';
+import { FamilyPerformanceService, FamilyPeriodReturn, lateEntrantDate } from './family-performance.service';
+import { ResolvedPeriod } from './periods';
+import { MatrixHorizon, matrixWindows } from './performance-matrix';
+import {
+  AttributionAccount,
+  SecurityAttribution,
+  attributeSecurities,
+} from './security-attribution';
+
+/**
+ * One column of the multi-period matrix. Carries the raw engine figures, not a
+ * pre-chosen basis: the frontend passes each column through `returnBasis()`,
+ * the one function that decides period MWRR (< 365 days) versus XIRR p.a.
+ * (≥ 365 days) for the headline, the exports and now this matrix alike.
+ */
+export interface MatrixColumn {
+  key: MatrixHorizon;
+  label: string;
+  available: boolean;
+  /** Why the column is "—": the horizon starts before inception, or the engine failed. */
+  reason?: string;
+  from: Date | null;
+  to: Date;
+  clampedToInception: boolean;
+  daysClamped: number;
+  periodDays: number;
+  openingValue: number;
+  closingValue: number;
+  netFlows: number;
+  returnPct: number | null;
+  annualizedReturnPct: number | null;
+  returnReason?: string;
+  benchmark: { code: string; name: string; xirr: number | null; interim: number | null } | null;
+  alpha: number | null;
+  annualizedAlpha: number | null;
+}
+
+export interface PerformanceMatrix {
+  asOf: Date;
+  market: Market;
+  /** The index every column is measured against (the sheet's comparison, else the subject's own). */
+  benchmark: { code: string; name: string } | null;
+  columns: MatrixColumn[];
+}
+
+type WindowFigures = Pick<
+  PeriodReturn,
+  | 'periodDays'
+  | 'openingValue'
+  | 'closingValue'
+  | 'netFlows'
+  | 'returnPct'
+  | 'annualizedReturnPct'
+  | 'returnReason'
+  | 'benchmark'
+  | 'alpha'
+  | 'annualizedAlpha'
+>;
+
+/**
+ * The Performance sheet's two analytical panels — the multi-period matrix and
+ * the security-level attribution — for a client or a household.
+ *
+ * Neither re-implements a return. The matrix asks the period engines
+ * (PerformanceBaselineService / FamilyPerformanceService) for each horizon, so
+ * a matrix cell and the headline for the same window are the same computation.
+ * The attribution values each account through the same snapshot-or-replay path
+ * and splits the same valuation-bounded flows by symbol (see
+ * security-attribution.ts).
+ */
+@Injectable()
+export class PerformanceInsightsService {
+  constructor(
+    private prisma: PrismaService,
+    private history: PortfolioHistoryService,
+    private performanceBaseline: PerformanceBaselineService,
+    private familyPerformance: FamilyPerformanceService,
+  ) {}
+
+  /* ── Matrix ─────────────────────────────────────────────────────────────── */
+
+  async clientMatrix(
+    clientId: string,
+    asOf: Date,
+    market: Market,
+    clientInception: Date | undefined,
+    benchmark?: string,
+  ): Promise<PerformanceMatrix> {
+    return this.matrix(asOf, market, clientInception, (w) =>
+      this.performanceBaseline.periodReturn(clientId, w, benchmark),
+    );
+  }
+
+  async familyMatrix(
+    familyId: string,
+    actor: Actor,
+    asOf: Date,
+    market: Market,
+    householdInception: Date | undefined,
+    benchmark?: string,
+  ): Promise<PerformanceMatrix> {
+    return this.matrix(asOf, market, householdInception, (w) =>
+      this.familyPerformance.periodReturn(familyId, w, actor, benchmark),
+    );
+  }
+
+  private async matrix(
+    asOf: Date,
+    market: Market,
+    inception: Date | undefined,
+    measure: (w: ResolvedPeriod) => Promise<PeriodReturn | FamilyPeriodReturn>,
+  ): Promise<PerformanceMatrix> {
+    const today = new Date();
+    const windows = matrixWindows(asOf > today ? today : asOf, market, inception);
+
+    // FYTD and since inception often resolve to the same window; measure each once.
+    const cache = new Map<string, Promise<WindowFigures>>();
+    const run = (w: ResolvedPeriod) => {
+      const key = `${w.from.getTime()}|${w.to.getTime()}`;
+      if (!cache.has(key)) cache.set(key, measure(w));
+      return cache.get(key)!;
+    };
+
+    const columns = await Promise.all(
+      windows.map(async (w): Promise<MatrixColumn> => {
+        const empty: Omit<MatrixColumn, 'available'> = {
+          key: w.key,
+          label: w.label,
+          to: w.resolved?.to ?? asOf,
+          from: w.resolved?.from ?? null,
+          clampedToInception: w.resolved?.clampedToInception ?? false,
+          daysClamped: w.resolved?.daysClamped ?? 0,
+          periodDays: 0,
+          openingValue: 0,
+          closingValue: 0,
+          netFlows: 0,
+          returnPct: null,
+          annualizedReturnPct: null,
+          benchmark: null,
+          alpha: null,
+          annualizedAlpha: null,
+        };
+        if (!w.resolved) return { ...empty, available: false, reason: w.reason };
+        try {
+          const r = await run(w.resolved);
+          return {
+            ...empty,
+            available: true,
+            periodDays: r.periodDays,
+            openingValue: r.openingValue,
+            closingValue: r.closingValue,
+            netFlows: r.netFlows,
+            returnPct: r.returnPct,
+            annualizedReturnPct: r.annualizedReturnPct,
+            returnReason: r.returnReason,
+            benchmark: r.benchmark
+              ? {
+                  code: r.benchmark.code,
+                  name: r.benchmark.name,
+                  xirr: r.benchmark.xirr,
+                  interim: r.benchmark.interim,
+                }
+              : null,
+            alpha: r.alpha,
+            annualizedAlpha: r.annualizedAlpha,
+          };
+        } catch (e: any) {
+          // One horizon the engine cannot value must not blank the others.
+          return { ...empty, available: false, reason: e?.message ?? 'Could not be measured' };
+        }
+      }),
+    );
+
+    const withBenchmark = columns.find((c) => c.benchmark);
+    return {
+      asOf: columns[columns.length - 1].to,
+      market,
+      benchmark: withBenchmark?.benchmark
+        ? { code: withBenchmark.benchmark.code, name: withBenchmark.benchmark.name }
+        : null,
+      columns,
+    };
+  }
+
+  /* ── Attribution ────────────────────────────────────────────────────────── */
+
+  async clientAttribution(clientId: string, resolved: ResolvedPeriod): Promise<SecurityAttribution> {
+    const account = await this.account({ id: clientId }, resolved);
+    return attributeSecurities({ from: resolved.from, to: resolved.to, accounts: [account] });
+  }
+
+  async familyAttribution(
+    familyId: string,
+    resolved: ResolvedPeriod,
+    actor: Actor,
+  ): Promise<SecurityAttribution> {
+    const family = await this.prisma.family.findUnique({
+      where: { id: familyId },
+      select: {
+        id: true,
+        ownerId: true,
+        clients: { select: { id: true, createdAt: true } },
+      },
+    });
+    // The attribution lists every member's positions: same 404 rule as the sheet.
+    assertOwns(actor, family, 'Family');
+    if (!family) throw new NotFoundException(`Family ${familyId} not found`);
+
+    const accounts = await Promise.all(family.clients.map((c) => this.account(c, resolved)));
+    return attributeSecurities({ from: resolved.from, to: resolved.to, accounts });
+  }
+
+  /**
+   * One account over the window: its two valuations (the same calls the period
+   * engines make) and its ledger, plus the late-entrant date a household would
+   * book for it.
+   */
+  private async account(
+    member: { id: string; createdAt?: Date },
+    { from, to }: ResolvedPeriod,
+  ): Promise<AttributionAccount> {
+    const [opening, closing, ledger, baseline] = await Promise.all([
+      this.history.getPortfolioAsOf(member.id, from),
+      this.history.getPortfolioAsOf(member.id, to),
+      // No upper bound: valuedWindowFlows applies the valuation bounds.
+      this.prisma.transaction.findMany({
+        where: { clientId: member.id, date: { gt: from } },
+        select: { ticker: true, type: true, amount: true, date: true },
+        orderBy: { date: 'asc' },
+      }),
+      this.prisma.portfolioBaseline.findUnique({
+        where: { clientId: member.id },
+        select: { baselineDate: true },
+      }),
+    ]);
+    const isHouseBaseline = isBulkImportClient({ baselineDate: baseline?.baselineDate });
+
+    const entryDate = member.createdAt
+      ? lateEntrantDate(
+          {
+            openingValue: opening.holdingsValue,
+            closingValue: closing.holdingsValue,
+            flows: valuedWindowFlows(ledger, 'TRANSACTIONAL', from, to, undefined, isHouseBaseline),
+            createdAt: member.createdAt,
+          },
+          from,
+          to,
+        )
+      : null;
+
+    return {
+      opening: opening.positions,
+      closing: closing.positions,
+      openingHoldingsValue: opening.holdingsValue,
+      closingHoldingsValue: closing.holdingsValue,
+      ledger,
+      isHouseBaseline,
+      entryDate: entryDate ?? undefined,
+    };
+  }
+}

@@ -8,6 +8,7 @@ import { PortfolioHistoryService } from './portfolio-history.service';
 import { PerformanceBaselineService } from './performance-baseline.service';
 import { BenchmarkHistoryService } from './benchmark-history.service';
 import { FamilyPerformanceService } from './family-performance.service';
+import { PerformanceInsightsService } from './performance-insights.service';
 import { SnapshotScheduler } from './snapshot.scheduler';
 import { PortfolioHistoryController } from './portfolio-history.controller';
 import { FamilyPerformanceController } from './family-performance.controller';
@@ -21,6 +22,7 @@ import { FamilyPerformanceController } from './family-performance.controller';
     PerformanceBaselineService,
     BenchmarkHistoryService,
     FamilyPerformanceService,
+    PerformanceInsightsService,
     SnapshotScheduler,
   ],
   // Exported so a future Reports/export feature can consume the read paths
