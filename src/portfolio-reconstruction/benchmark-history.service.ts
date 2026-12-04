@@ -3,6 +3,7 @@ import { PrismaService } from '../common/prisma/prisma.service';
 import { HistoricalPriceService } from '../historical-price/historical-price.service';
 import { benchmarkXirr, capitalStartDate, CashFlow } from '../analytics/calculators/xirr';
 import { DEFAULT_MARKET, MARKETS, Market } from '../common/market-scope';
+import { weekdaysBetween } from './equity-curve';
 
 export interface BenchmarkWindowResult {
   code: string;
@@ -99,6 +100,31 @@ export class BenchmarkHistoryService {
 
     const units = openingValue / openClose;
     return units * closeAtTo;
+  }
+
+  /**
+   * The benchmark's level across [from, to] as an on-or-before lookup, with the
+   * sessions it traded. For a daily series; `closeOn` answers one date.
+   */
+  async levelSeries(
+    code: string,
+    from: Date,
+    to: Date,
+  ): Promise<{ sessions: string[]; level: (date: Date) => number | null } | null> {
+    const bm = await this.resolveBenchmark(code, null);
+    if (!bm) return null;
+
+    const symbols = [bm.symbol, ...(bm.fxSymbol ? [bm.fxSymbol] : [])];
+    const series = await this.prices.closeSeries(symbols, from, to, weekdaysBetween(from, to));
+    const index = series.get(bm.symbol)!;
+    const fx = bm.fxSymbol ? series.get(bm.fxSymbol)! : null;
+
+    const level = (date: Date) => {
+      const i = index.at(date);
+      const x = fx ? fx.at(date) : 1;
+      return i && x ? i * x : null;
+    };
+    return { sessions: index.days, level };
   }
 
   /**

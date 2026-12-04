@@ -1,14 +1,20 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { Market } from '../common/market-scope';
-import { AssetScope } from '../common/asset-class';
+import { AssetScope, inAssetScope } from '../common/asset-class';
 import { scopeLedger, scopePortfolio } from './asset-scope';
 import { Actor, assertOwns } from '../common/ownership-scope';
-import { isBulkImportClient, valuedWindowFlows } from '../analytics/calculators/flows';
+import { LedgerEntry, isBulkImportClient, valuedWindowFlows } from '../analytics/calculators/flows';
+import { CashFlow } from '../analytics/calculators/xirr';
 import { PortfolioHistoryService } from './portfolio-history.service';
 import { PerformanceBaselineService, PeriodReturn } from './performance-baseline.service';
 import { FamilyPerformanceService, FamilyPeriodReturn, lateEntrantDate } from './family-performance.service';
 import { ResolvedPeriod } from './periods';
+import { BenchmarkHistoryService } from './benchmark-history.service';
+import { PortfolioReconstructionService } from './portfolio-reconstruction.service';
+import { HistoricalPriceService } from '../historical-price/historical-price.service';
+import { isPreListing, loadPreListingWindows } from '../corporate-actions/demerger';
+import { EquityCurve, buildEquityCurve, curveDates } from './equity-curve';
 import { MatrixHorizon, matrixWindows } from './performance-matrix';
 import {
   AttributionAccount,
@@ -84,6 +90,9 @@ export class PerformanceInsightsService {
     private history: PortfolioHistoryService,
     private performanceBaseline: PerformanceBaselineService,
     private familyPerformance: FamilyPerformanceService,
+    private reconstruction: PortfolioReconstructionService,
+    private prices: HistoricalPriceService,
+    private benchmarkHistory: BenchmarkHistoryService,
   ) {}
 
   /* ── Matrix ─────────────────────────────────────────────────────────────── */
@@ -190,6 +199,134 @@ export class PerformanceInsightsService {
         ? { code: withBenchmark.benchmark.code, name: withBenchmark.benchmark.name }
         : null,
       columns,
+    };
+  }
+
+  /* ── Equity curve ───────────────────────────────────────────────────────── */
+
+  async clientEquityCurve(
+    clientId: string,
+    resolved: ResolvedPeriod,
+    benchmark?: string,
+    scope: AssetScope = 'ALL',
+  ): Promise<EquityCurve> {
+    const headline = await this.performanceBaseline.periodReturn(clientId, resolved, benchmark, scope);
+    return this.equityCurve([{ id: clientId }], resolved, headline, scope);
+  }
+
+  async familyEquityCurve(
+    familyId: string,
+    resolved: ResolvedPeriod,
+    actor: Actor,
+    benchmark?: string,
+    scope: AssetScope = 'ALL',
+  ): Promise<EquityCurve> {
+    // Ownership is asserted in here, before any member is valued.
+    const headline = await this.familyPerformance.periodReturn(familyId, resolved, actor, benchmark, scope);
+    const members = headline.members.map((m) => ({
+      id: m.clientId,
+      // Booked the way the headline books it: the arriving balance is capital
+      // on the entry date, so it adds nothing to the line.
+      arrival: m.entryDate ? { date: m.entryDate, value: m.closingValue } : undefined,
+    }));
+    return this.equityCurve(members, resolved, headline, scope);
+  }
+
+  /**
+   * The window's growth-of-100 line for one account or several measured as one.
+   *
+   * Both ends are the headline's own figures. Only the sessions between them
+   * are valued here, from one ledger replay per account and one close series
+   * per symbol.
+   */
+  private async equityCurve(
+    members: Array<{ id: string; arrival?: { date: Date; value: number } }>,
+    { from, to }: ResolvedPeriod,
+    headline: Pick<PeriodReturn, 'openingValue' | 'closingValue' | 'returnPct' | 'returnReason' | 'benchmark'>,
+    scope: AssetScope,
+  ): Promise<EquityCurve> {
+    const bm = headline.benchmark;
+    const base = { from, to, benchmark: bm ? { code: bm.code, name: bm.name } : null };
+    if (headline.returnPct === null) {
+      return { ...base, points: [], reason: headline.returnReason ?? 'The return over this period could not be measured.' };
+    }
+
+    const index = bm ? await this.benchmarkHistory.levelSeries(bm.code, from, to) : null;
+    const dates = curveDates(from, to, index?.sessions ?? null);
+    if (dates.length < 2) return { ...base, points: [], reason: 'This period has not run for a full day yet.' };
+
+    const [accounts, unlisted] = await Promise.all([
+      Promise.all(
+        members.map(async (m) => {
+          const [timeline, ledger, baseline] = await Promise.all([
+            this.reconstruction.positionTimeline(m.id, dates),
+            this.prisma.transaction.findMany({
+              where: { clientId: m.id, date: { gt: from } },
+              select: { ticker: true, type: true, amount: true, date: true },
+              orderBy: { date: 'asc' },
+            }),
+            this.prisma.portfolioBaseline.findUnique({
+              where: { clientId: m.id },
+              select: { baselineDate: true },
+            }),
+          ]);
+          return {
+            arrival: m.arrival,
+            timeline: timeline.map((day) => day.filter((p) => inAssetScope(p.ticker, scope))),
+            ledger: scopeLedger(ledger, scope) as LedgerEntry[],
+            isHouseBaseline: isBulkImportClient({ baselineDate: baseline?.baselineDate }),
+          };
+        }),
+      ),
+      loadPreListingWindows(this.prisma),
+    ]);
+
+    const tickers = accounts.flatMap((a) => a.timeline.flatMap((day) => day.map((p) => p.ticker)));
+    const closes = await this.prices.closeSeries(
+      tickers,
+      from,
+      to,
+      dates.slice(0, -1).map((d) => d.toISOString().slice(0, 10)),
+    );
+
+    const last = dates.length - 1;
+    const values = dates.map((date, i) => {
+      if (i === 0) return headline.openingValue;
+      if (i === last) return headline.closingValue;
+      return accounts.reduce((sum, a) => {
+        if (a.arrival) return sum + (date >= a.arrival.date ? a.arrival.value : 0);
+        return (
+          sum +
+          a.timeline[i].reduce((s, p) => {
+            // Cost stands in before a demerged company lists, and where no
+            // price exists at all: the two rules reconstruct() applies.
+            const close = isPreListing(unlisted, p.ticker, date) ? null : closes.get(p.ticker)?.at(date);
+            return s + (close ? p.quantity * close : p.costBasisTotal);
+          }, 0)
+        );
+      }, 0);
+    });
+
+    const now = new Date();
+    const flowsThrough = (i: number): CashFlow[] =>
+      accounts
+        .flatMap((a): CashFlow[] => {
+          if (a.arrival) {
+            return dates[i] >= a.arrival.date ? [{ date: a.arrival.date, amount: -a.arrival.value }] : [];
+          }
+          return valuedWindowFlows(a.ledger, 'TRANSACTIONAL', from, dates[i], undefined, a.isHouseBaseline, now);
+        })
+        .sort((x, y) => x.date.getTime() - y.date.getTime());
+
+    return {
+      ...base,
+      points: buildEquityCurve({
+        dates,
+        values,
+        flowsThrough,
+        indexLevel: index?.level ?? null,
+        closing: { portfolio: headline.returnPct, benchmark: bm?.interim ?? null },
+      }),
     };
   }
 

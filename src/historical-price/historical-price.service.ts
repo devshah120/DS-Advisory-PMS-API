@@ -44,6 +44,14 @@ export interface ResolvedClose {
   status: PriceStatus;
 }
 
+/** One ticker's closes over a window. */
+export interface CloseSeries {
+  /** The sessions it has a close for, ascending (YYYY-MM-DD). */
+  days: string[];
+  /** The close on or before a date; null before the first one. */
+  at: (date: Date) => number | null;
+}
+
 /**
  * The single place that resolves "closing price of TICKER on or before DATE".
  *
@@ -196,6 +204,82 @@ export class HistoricalPriceService {
         `using stored ${fallback.source} bar from ${isoDay(fallback.date)}`,
     );
     return { price: fallback.close, priceDate: isoDay(fallback.date), status: 'stale' };
+  }
+
+  /**
+   * Every close of each ticker across [from, to], as an on-or-before lookup.
+   *
+   * For a daily series (the equity curve), where resolving one date at a time
+   * would be a query per position per day. Same evidence as `resolveClose`:
+   * settled stored bars first, and the market source whenever the store is
+   * missing any of `sessions`. Fetched bars are not written back here: a whole
+   * book's history would be thousands of upserts inside one page load, and
+   * MarketService already caches the fetch. If a ticker cannot be fetched, its
+   * stored bars of any provenance stand in, as they do for a single date.
+   */
+  async closeSeries(
+    tickers: string[],
+    from: Date,
+    to: Date,
+    sessions: ReadonlyArray<string>,
+  ): Promise<Map<string, CloseSeries>> {
+    const unique = [...new Set(tickers)];
+    const start = addDays(utcDay(from), -HistoricalPriceService.BACKFILL_LOOKBACK_DAYS);
+    const rows = unique.length
+      ? await this.prisma.priceBar.findMany({
+          where: { symbol: { in: unique }, date: { gte: start, lt: addDays(utcDay(to), 1) } },
+          select: { symbol: true, date: true, close: true, source: true },
+        })
+      : [];
+
+    const stored = new Map<string, typeof rows>();
+    for (const r of rows) stored.set(r.symbol, [...(stored.get(r.symbol) ?? []), r]);
+
+    const today = isoDay(utcDay(new Date()));
+    const out = new Map<string, CloseSeries>();
+
+    const load = async (ticker: string) => {
+      const own = stored.get(ticker) ?? [];
+      const closes = new Map<string, number>();
+      for (const r of own) {
+        if (HistoricalPriceService.SETTLED_SOURCES.includes(r.source)) closes.set(isoDay(r.date), r.close);
+      }
+
+      if (sessions.some((d) => d < today && !closes.has(d))) {
+        try {
+          for (const b of await this.market.history(ticker, isoDay(start))) {
+            if (b.date < today && !closes.has(b.date)) closes.set(b.date, b.rawClose);
+          }
+        } catch (error) {
+          this.logger.warn(`Close series for ${ticker} is from stored bars only: ${(error as Error).message}`);
+          for (const r of own) if (!closes.has(isoDay(r.date))) closes.set(isoDay(r.date), r.close);
+        }
+      }
+
+      const days = [...closes.keys()].sort();
+      const at = (date: Date) => {
+        const target = isoDay(date);
+        let lo = 0;
+        let hi = days.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (days[mid] <= target) lo = mid + 1;
+          else hi = mid;
+        }
+        return lo > 0 ? closes.get(days[lo - 1])! : null;
+      };
+      out.set(ticker, { days, at });
+    };
+
+    // A few at a time: a large household is eighty symbols, and the source
+    // throttles a burst that size.
+    const queue = [...unique];
+    await Promise.all(
+      Array.from({ length: 8 }, async () => {
+        for (let t = queue.shift(); t !== undefined; t = queue.shift()) await load(t);
+      }),
+    );
+    return out;
   }
 
   /**

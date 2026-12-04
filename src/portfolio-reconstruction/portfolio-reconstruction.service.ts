@@ -54,10 +54,8 @@ export class PortfolioReconstructionService {
     private prices: HistoricalPriceService,
   ) {}
 
-  async reconstruct(clientId: string, asOfDate: Date): Promise<ReconstructedPortfolio> {
-    const client = await this.prisma.client.findUnique({ where: { id: clientId } });
-    if (!client) throw new NotFoundException(`Client ${clientId} not found`);
-
+  /** The book a replay starts from: the stored baseline, or a synthetic empty one. */
+  private async openingBook(clientId: string) {
     /**
      * An account with no stored baseline is stood up on a SYNTHETIC empty one —
      * no holdings, no cash. That is not missing data: an account that never had
@@ -116,14 +114,6 @@ export class PortfolioReconstructionService {
       }>,
     };
 
-    if (asOfDate < baselineRow.baselineDate) {
-      throw new BadRequestException(
-        `Requested date ${asOfDate.toISOString().slice(0, 10)} is before the baseline date ` +
-          `${baselineRow.baselineDate.toISOString().slice(0, 10)}. Nothing can be reconstructed ` +
-          `before the baseline — history prior to it was not tracked.`,
-      );
-    }
-
     const positions = new Map<string, WorkingPosition>();
     for (const h of baselineRow.holdings) {
       positions.set(h.ticker, {
@@ -135,6 +125,61 @@ export class PortfolioReconstructionService {
         industry: h.industry,
         country: (h as { country?: string }).country ?? 'Unknown',
       });
+    }
+    return { stored, baselineRow, positions };
+  }
+
+  /**
+   * What the client held on each of `dates` (ascending), from ONE pass over the
+   * ledger. Same opening book, same import-artifact rule, same row order and
+   * same end-of-day bound as `reconstruct`, so a date's positions here are the
+   * positions a full reconstruction of it would price. Quantities and cost
+   * only: pricing a whole window is the caller's job (see closeSeries).
+   */
+  async positionTimeline(
+    clientId: string,
+    dates: Date[],
+  ): Promise<Array<Array<{ ticker: string; quantity: number; costBasisTotal: number }>>> {
+    const { stored, baselineRow, positions } = await this.openingBook(clientId);
+    const bulkImport = isBulkImportClient({ baselineDate: stored?.baselineDate });
+    const rows = (
+      await this.prisma.transaction.findMany({
+        where: { clientId, date: { gt: baselineRow.baselineDate } },
+        orderBy: { date: 'asc' },
+      })
+    )
+      .filter((t) => !isImportArtifact(t, bulkImport))
+      .sort(compareLedgerRows);
+
+    const today = utcDay(new Date()).getTime();
+    const lotBasis = new Map<string, { basis: number; from: WorkingPosition }>();
+    let next = 0;
+
+    return dates.map((date) => {
+      const day = utcDay(date).getTime();
+      const bound = day >= today ? Infinity : day + MS_PER_DAY;
+      while (next < rows.length && rows[next].date.getTime() < bound) {
+        this.applyTransaction(positions, rows[next], () => undefined, lotBasis);
+        next += 1;
+      }
+      return [...positions.values()]
+        .filter((p) => p.quantity !== 0)
+        .map(({ ticker, quantity, costBasisTotal }) => ({ ticker, quantity, costBasisTotal }));
+    });
+  }
+
+  async reconstruct(clientId: string, asOfDate: Date): Promise<ReconstructedPortfolio> {
+    const client = await this.prisma.client.findUnique({ where: { id: clientId } });
+    if (!client) throw new NotFoundException(`Client ${clientId} not found`);
+
+    const { stored, baselineRow, positions } = await this.openingBook(clientId);
+
+    if (asOfDate < baselineRow.baselineDate) {
+      throw new BadRequestException(
+        `Requested date ${asOfDate.toISOString().slice(0, 10)} is before the baseline date ` +
+          `${baselineRow.baselineDate.toISOString().slice(0, 10)}. Nothing can be reconstructed ` +
+          `before the baseline — history prior to it was not tracked.`,
+      );
     }
 
     let cash = baselineRow.openingCash;

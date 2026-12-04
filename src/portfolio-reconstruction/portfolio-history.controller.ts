@@ -229,6 +229,36 @@ export class PortfolioHistoryController {
     };
   }
 
+  /**
+   * The cumulative growth-of-100 line over the same window `return` measures,
+   * ending on that window's own period return and benchmark.
+   */
+  @Get('equity-curve')
+  async equityCurve(
+    @Param('clientId') clientId: string,
+    @Req() req: AuthedRequest,
+    @Query('period') period?: string,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('benchmark') benchmark?: string,
+    /** all | equity | mf — measure the whole book or one sleeve of it. */
+    @Query('scope') scope?: string,
+  ) {
+    await this.assertAccess(clientId, req.user);
+    const from_ = from ? this.parseDate(from) : undefined;
+    const [market, clientInception] = await Promise.all([
+      this.marketFor(clientId),
+      this.clientInceptionFor(clientId),
+    ]);
+    const resolved = resolvePeriod(period ?? (from_ ? 'CUSTOM' : 'INCEPTION'), {
+      from: from_,
+      to: to ? this.parseDate(to) : undefined,
+      market,
+      clientInception,
+    });
+    return this.insights.clientEquityCurve(clientId, resolved, benchmark, parseAssetScope(scope));
+  }
+
   private parseDate(raw: string): Date {
     const parsed = new Date(`${raw}T00:00:00.000Z`);
     if (Number.isNaN(parsed.getTime())) {
