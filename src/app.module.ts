@@ -25,6 +25,7 @@ import { CorporateActionsModule } from './corporate-actions/corporate-actions.mo
 import { ReviewPackModule } from './review-pack/review-pack.module';
 import { ReconciliationModule } from './reconciliation/reconciliation.module';
 import { MarketScannerModule } from './market-scanner/market-scanner.module';
+import { ZerodhaModule } from './broker/zerodha/zerodha.module';
 
 @Module({
   imports: [
@@ -65,6 +66,8 @@ import { MarketScannerModule } from './market-scanner/market-scanner.module';
     ReconciliationModule,
     // 52-week highs/lows and volume shockers across NSE and BSE. See market-scanner.module.ts.
     MarketScannerModule,
+    // Holdings and trades read from clients' Zerodha accounts. See zerodha.service.ts.
+    ZerodhaModule,
   ],
 })
 export class AppModule {}

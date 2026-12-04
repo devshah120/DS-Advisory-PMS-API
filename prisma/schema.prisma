@@ -292,7 +292,7 @@ model Client {
   /// charged 12 days, not the full quarter — see fee-proration.ts for the
   /// method and why quarter-end NAV alone could not express it. Defaulted for
   /// clients created before this field existed; required on create going forward.
-  feeRatePercent Float    @default(0)
+  feeRatePercent Float @default(0)
 
   /// Flat tax withheld at source from this mandate's cash dividends, as a
   /// percent (25 for 25%). Meant for foreign withholding, e.g. a US book held
@@ -311,7 +311,7 @@ model Client {
   /// record was entered into Giriraj Global Consultants and may postdate real inception for
   /// backfilled clients. Defaults to createdAt's value at write time for
   /// clients created before this field existed.
-  inceptionDate  DateTime @default(now())
+  inceptionDate DateTime @default(now())
 
   holdings     Holding[]
   transactions Transaction[]
@@ -800,11 +800,11 @@ model FxRate {
 /// 31-Jan-2018 (or on the last trading day before it, if it did not trade
 /// that day), not the closing price.
 model GrandfatheredFmv {
-  id        String   @id @default(cuid()) @map("_id")
-  symbol    String   @unique
+  id        String  @id @default(cuid()) @map("_id")
+  symbol    String  @unique
   fmv       Float
   /// "manual" today; kept so an imported value stays distinguishable.
-  source    String   @default("manual")
+  source    String  @default("manual")
   /// The user who last set it.
   updatedBy String?
 
@@ -1484,19 +1484,19 @@ model BseScripCode {
 /// collection needs no index that `db push` would have to create.
 model DailyMarketEod {
   /// Trading date, YYYY-MM-DD.
-  id          String   @id @map("_id")
+  id          String  @id @map("_id")
   /// "TRADED", or "CLOSED" for a day the exchanges published nothing, kept so
   /// it is not asked for again.
   status      String
-  nseCount    Int      @default(0)
-  bseCount    Int      @default(0)
+  nseCount    Int     @default(0)
+  bseCount    Int     @default(0)
   /// False when that file was not out yet; the next run tries again.
-  hasBse      Boolean  @default(false)
-  hasDelivery Boolean  @default(false)
+  hasBse      Boolean @default(false)
+  hasDelivery Boolean @default(false)
   rows        Bytes?
   /// Splits, bonuses, demergers and rights NSE listed that day, with ex-dates
   /// about a week ahead. Fetched about weekly, so most sessions have none.
-  hasActions  Boolean  @default(false)
+  hasActions  Boolean @default(false)
   actions     Json?
 
   createdAt DateTime @default(now())
@@ -1511,7 +1511,7 @@ model DailyMarketEod {
 /// one and never a half-written mixture.
 model MarketScanSnapshot {
   /// Always "latest".
-  id       String @id @map("_id")
+  id       String   @id @map("_id")
   /// The session scanned, YYYY-MM-DD.
   asOf     String
   /// Sessions of history behind it; below 252 until the first load finishes.
@@ -2202,4 +2202,95 @@ model CorporateActionAuditLog {
   @@index([action])
   @@index([createdAt])
   @@map("corporate_action_audit_log")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Broker sync (Zerodha Kite Connect)
+//
+// The natural key is the `_id` in all three collections. Prisma's @@unique does
+// not create an index on MongoDB until `db push` runs, and `_id` is the one
+// unique index every collection is guaranteed to have.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// One client's link to their Zerodha account. A row can exist with no API
+/// credentials: a client whose trades arrive only by tradebook upload.
+model BrokerConnection {
+  clientId String @id @map("_id")
+
+  /// The Zerodha client ID (AB1234). A login by any other account is refused.
+  zerodhaUserId  String?
+  apiKey         String?
+  /// AES-256-GCM, see common/crypto.util.ts. Never returned by the API.
+  apiSecretEnc   String?
+  /// Today's session token, encrypted. Zerodha expires it at 6 AM IST.
+  accessTokenEnc String?
+  tokenExpiresAt DateTime?
+
+  /// Book the day's trades without review, once the market has closed.
+  autoBook Boolean @default(false)
+
+  lastLoginAt DateTime?
+  lastSyncAt  DateTime?
+  lastError   String?
+  /// The last holdings comparison (ReconcileReport in zerodha.logic.ts).
+  lastReport  Json?
+
+  /// Held while a sync or a booking runs, so two never book the same trade.
+  lockedUntil DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("broker_connections")
+}
+
+/// What Zerodha said the client owned at the open of one day. The last sync of
+/// the day replaces the earlier ones.
+model BrokerSnapshot {
+  /// "<clientId>:<YYYY-MM-DD>"
+  id       String   @id @map("_id")
+  clientId String
+  day      String
+  /// BrokerHolding[] in zerodha.logic.ts.
+  holdings Json
+  cash     Float?
+  takenAt  DateTime
+
+  @@index([clientId, day])
+  @@map("broker_snapshots")
+}
+
+/// One exchange fill. Kept because Zerodha's API forgets a trade overnight.
+/// `state` is a plain string: a new enum value would break an older deployed
+/// build (see the enum note on TransactionType).
+model BrokerFill {
+  /// "<clientId>:<day>:<exchange>:<trade id>:<side>"
+  id            String  @id @map("_id")
+  clientId      String
+  day           String
+  exchange      String
+  tradingSymbol String
+  isin          String?
+  /// The symbol GGC books it under; null until it is resolved.
+  ticker        String?
+  side          String
+  quantity      Float
+  price         Float
+  /// CNC, MIS, MTF. Null from a tradebook, which does not say.
+  product       String?
+  orderId       String?
+  /// "HH:MM:SS" IST.
+  time          String?
+  /// API | TRADEBOOK
+  source        String
+  /// NEW | BOOKED | IGNORED
+  state         String  @default("NEW")
+  reference     String?
+  lastError     String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([clientId, day])
+  @@map("broker_fills")
 }

@@ -119,6 +119,13 @@ export class IsinResolverService {
     return out;
   }
 
+  /** ISIN → symbol from NSE's masters alone, for ISINs Yahoo is no help with (ETFs). */
+  async listed(isins: string[]): Promise<Map<string, string>> {
+    if (isins.length === 0) return new Map();
+    const master = (await this.master()).byIsin;
+    return new Map(isins.filter((i) => master.has(i)).map((i) => [i, master.get(i)!]));
+  }
+
   /**
    * The reverse direction: symbol → ISIN, name and ETF class, for the tax
    * reports. A '.BO' symbol is looked up under its NSE twin, which carries the

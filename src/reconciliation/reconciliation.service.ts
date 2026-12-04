@@ -12,6 +12,7 @@ import {
   isBulkImportClient,
 } from '../analytics/calculators/flows';
 import { CLOSED_POSITION_EPSILON } from '../holdings/ledger-replay';
+import { isMutualFundSymbol } from '../common/asset-class';
 import { Actor } from '../common/ownership-scope';
 import {
   ReconciliationAdjustmentDto,
@@ -63,6 +64,33 @@ export interface ReconciliationContext {
   /** Live quote and name for statement securities the book does not hold. */
   quotes: Record<string, { price: number | null; company: string }>;
   priceExceptions: HoldingsAsOf['priceExceptions'];
+}
+
+/**
+ * Why a row of this date would be ignored by the replay, or null when it counts.
+ * A fix that does not show up in the next reconciliation is worse than none:
+ * the user believes the gap is closed, but every return figure still runs on
+ * the old ledger.
+ *
+ * Every book opens on the 30-June close (rows on or before it are
+ * pre-baseline). A bulk-imported book also reads its 1-July BUYs as the
+ * opening import.
+ */
+export function replayProblem(
+  date: Date,
+  type: 'BUY' | 'SELL' | 'BONUS',
+  baselineDate: Date | null | undefined,
+): string | null {
+  if (date.getTime() <= JUN30_REBASE_DATE.getTime()) {
+    return 'Every book opens on the 30 June 2026 close. Date the entry 1 July 2026 or later.';
+  }
+  if (baselineDate && date.getTime() <= baselineDate.getTime()) {
+    return `This book's baseline is ${baselineDate.toISOString().slice(0, 10)}. Date the entry after it.`;
+  }
+  if (type === 'BUY' && isBulkImportClient({ baselineDate }) && date.getTime() <= IMPORT_CUTOVER_DATE.getTime()) {
+    return 'This book was bulk-imported, so a 1 July BUY is read as part of the opening import. Date the purchase 2 July 2026 or later.';
+  }
+  return null;
 }
 
 /**
@@ -121,6 +149,9 @@ export class ReconciliationService {
       if (heldSet.has(p.symbol)) isinBySymbol.set(p.symbol, p.isin.toUpperCase());
     }
 
+    // A fund is held under its ISIN, so it is its own identifier.
+    for (const t of held) if (isMutualFundSymbol(t)) isinBySymbol.set(t, t.toUpperCase());
+
     if (market === 'INDIA') {
       const described = await this.isins.describe(held.filter((t) => !isinBySymbol.has(t)));
       for (const [symbol, sec] of described) isinBySymbol.set(symbol, sec.isin.toUpperCase());
@@ -137,13 +168,15 @@ export class ReconciliationService {
     }
 
     if (market === 'INDIA') {
-      // Skip mutual-fund ISINs (INF…). NSE's masters do not carry them and
-      // Yahoo cannot price them, so asking only adds a timeout per row.
-      const unresolved = statementIsins.filter(
-        (i) => !symbolByIsin.has(i) && i.startsWith('IN') && !i.startsWith('INF'),
-      );
-      if (unresolved.length > 0) {
-        const resolved = await this.isins.resolve(unresolved);
+      // An INF… ISIN is an ETF when NSE lists it and a fund when it does not.
+      // Yahoo knows neither by ISIN, so asking it only adds a timeout per row.
+      const unresolved = statementIsins.filter((i) => !symbolByIsin.has(i) && i.startsWith('IN'));
+      const inf = unresolved.filter(isMutualFundSymbol);
+      const listed = await this.isins.listed(inf);
+      for (const i of inf) symbolByIsin.set(i, listed.get(i) ?? i);
+      const shares = unresolved.filter((i) => !isMutualFundSymbol(i));
+      if (shares.length > 0) {
+        const resolved = await this.isins.resolve(shares);
         for (const [isin, symbol] of resolved) symbolByIsin.set(isin, symbol);
       }
     }
@@ -258,39 +291,14 @@ export class ReconciliationService {
     return date;
   }
 
-  /**
-   * Refuses a date the replay would silently ignore. A fix that does not show
-   * up in the next reconciliation is worse than none: the user believes the
-   * gap is closed, but every return figure still runs on the old ledger.
-   *
-   * Every book opens on the 30-June close (rows on or before it are
-   * pre-baseline). A bulk-imported book also reads its 1-July BUYs as the
-   * opening import.
-   */
+  /** Refuses a date the replay would silently ignore. See replayProblem. */
   private async assertReplayable(clientId: string, date: Date, type: 'BUY' | 'SELL' | 'BONUS') {
-    if (date.getTime() <= JUN30_REBASE_DATE.getTime()) {
-      throw new BadRequestException(
-        'Every book opens on the 30 June 2026 close. Date the entry 1 July 2026 or later.',
-      );
-    }
     const baseline = await this.prisma.portfolioBaseline.findUnique({
       where: { clientId },
       select: { baselineDate: true },
     });
-    if (baseline && date.getTime() <= baseline.baselineDate.getTime()) {
-      throw new BadRequestException(
-        `This book's baseline is ${baseline.baselineDate.toISOString().slice(0, 10)}. Date the entry after it.`,
-      );
-    }
-    if (
-      type === 'BUY' &&
-      isBulkImportClient({ baselineDate: baseline?.baselineDate }) &&
-      date.getTime() <= IMPORT_CUTOVER_DATE.getTime()
-    ) {
-      throw new BadRequestException(
-        'This book was bulk-imported, so a 1 July BUY is read as part of the opening import. Date the purchase 2 July 2026 or later.',
-      );
-    }
+    const problem = replayProblem(date, type, baseline?.baselineDate);
+    if (problem) throw new BadRequestException(problem);
   }
 
   private async quote(
