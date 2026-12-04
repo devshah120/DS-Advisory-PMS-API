@@ -24,6 +24,7 @@ import { SubscriptionModule } from './subscription/subscription.module';
 import { CorporateActionsModule } from './corporate-actions/corporate-actions.module';
 import { ReviewPackModule } from './review-pack/review-pack.module';
 import { ReconciliationModule } from './reconciliation/reconciliation.module';
+import { MarketScannerModule } from './market-scanner/market-scanner.module';
 
 @Module({
   imports: [
@@ -62,6 +63,8 @@ import { ReconciliationModule } from './reconciliation/reconciliation.module';
     ReviewPackModule,
     // Holdings reconciliation against a broker/demat statement. See reconciliation.module.ts.
     ReconciliationModule,
+    // 52-week highs/lows and volume shockers across NSE and BSE. See market-scanner.module.ts.
+    MarketScannerModule,
   ],
 })
 export class AppModule {}
