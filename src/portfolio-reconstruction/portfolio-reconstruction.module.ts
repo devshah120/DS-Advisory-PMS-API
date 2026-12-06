@@ -12,6 +12,7 @@ import { PerformanceInsightsService } from './performance-insights.service';
 import { SnapshotScheduler } from './snapshot.scheduler';
 import { PortfolioHistoryController } from './portfolio-history.controller';
 import { FamilyPerformanceController } from './family-performance.controller';
+import { SecurityNamesService } from './security-names.service';
 
 @Module({
   imports: [PrismaModule, MarketModule, LegacyBaselineModule, HistoricalPriceModule],
@@ -23,6 +24,7 @@ import { FamilyPerformanceController } from './family-performance.controller';
     BenchmarkHistoryService,
     FamilyPerformanceService,
     PerformanceInsightsService,
+    SecurityNamesService,
     SnapshotScheduler,
   ],
   // Exported so a future Reports/export feature can consume the read paths

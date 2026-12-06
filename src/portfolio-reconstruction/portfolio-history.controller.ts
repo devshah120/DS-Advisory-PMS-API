@@ -16,7 +16,7 @@ import { Market, parseMarket } from '../common/market-scope';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { Actor, assertCanAccessClient } from '../common/ownership-scope';
 import { parseAssetScope } from '../common/asset-class';
-import { AmfiService } from '../market/amfi/amfi.service';
+import { SecurityNamesService } from './security-names.service';
 
 type AuthedRequest = { user: Actor };
 
@@ -34,7 +34,7 @@ export class PortfolioHistoryController {
     private performanceBaseline: PerformanceBaselineService,
     private insights: PerformanceInsightsService,
     private prisma: PrismaService,
-    private amfi: AmfiService,
+    private names: SecurityNamesService,
   ) {}
 
   /**
@@ -97,7 +97,7 @@ export class PortfolioHistoryController {
     await this.assertAccess(clientId, req.user);
     const parsed = this.parseDate(date);
     const portfolio = await this.history.getPortfolioAsOf(clientId, parsed);
-    return { ...portfolio, positions: await this.amfi.withFundNames(portfolio.positions, (p) => p.ticker) };
+    return { ...portfolio, positions: await this.names.withNames(portfolio.positions, (p) => p.ticker) };
   }
 
   /**
@@ -223,9 +223,9 @@ export class PortfolioHistoryController {
     const result = await this.insights.clientAttribution(clientId, resolved, parseAssetScope(scope));
     return {
       ...result,
-      rows: await this.amfi.withFundNames(result.rows, (r) => r.symbol),
-      top: await this.amfi.withFundNames(result.top, (r) => r.symbol),
-      bottom: await this.amfi.withFundNames(result.bottom, (r) => r.symbol),
+      rows: await this.names.withNames(result.rows, (r) => r.symbol),
+      top: await this.names.withNames(result.top, (r) => r.symbol),
+      bottom: await this.names.withNames(result.bottom, (r) => r.symbol),
     };
   }
 

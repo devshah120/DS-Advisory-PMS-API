@@ -16,7 +16,7 @@ import { Market, parseMarket } from '../common/market-scope';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { Actor, assertOwns } from '../common/ownership-scope';
 import { parseAssetScope } from '../common/asset-class';
-import { AmfiService } from '../market/amfi/amfi.service';
+import { SecurityNamesService } from './security-names.service';
 
 type AuthedRequest = { user: Actor };
 
@@ -36,7 +36,7 @@ export class FamilyPerformanceController {
     private familyPerformance: FamilyPerformanceService,
     private insights: PerformanceInsightsService,
     private prisma: PrismaService,
-    private amfi: AmfiService,
+    private names: SecurityNamesService,
   ) {}
 
   /**
@@ -185,9 +185,9 @@ export class FamilyPerformanceController {
     const result = await this.insights.familyAttribution(familyId, resolved, req.user, parseAssetScope(scope));
     return {
       ...result,
-      rows: await this.amfi.withFundNames(result.rows, (r) => r.symbol),
-      top: await this.amfi.withFundNames(result.top, (r) => r.symbol),
-      bottom: await this.amfi.withFundNames(result.bottom, (r) => r.symbol),
+      rows: await this.names.withNames(result.rows, (r) => r.symbol),
+      top: await this.names.withNames(result.top, (r) => r.symbol),
+      bottom: await this.names.withNames(result.bottom, (r) => r.symbol),
     };
   }
 
