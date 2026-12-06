@@ -33,6 +33,7 @@
     "seed:heg-demerger": "ts-node -r tsconfig-paths/register src/analytics/scripts/seed-heg-demerger.ts",
     "process:due-actions": "ts-node -r tsconfig-paths/register src/analytics/scripts/process-due-actions.ts",
     "reconcile:ledger": "ts-node -T --project scripts/tsconfig.json scripts/reconcile-ledger.ts",
+    "backfill:sector-classification": "ts-node -r tsconfig-paths/register src/analytics/scripts/backfill-sector-classification.ts",
     "zerodha:status": "ts-node -r tsconfig-paths/register src/broker/zerodha/status.cli.ts"
   },
   "dependencies": {

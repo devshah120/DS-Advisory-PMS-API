@@ -181,11 +181,17 @@ export class ClassificationService {
         market: marketForSymbol(ticker),
         source: 'manual',
         reviewedAt: new Date(),
+        classificationSource: 'MANUAL',
+        classifiedAt: new Date(),
       },
       update: {
         sector,
         source: 'manual',
         reviewedAt: new Date(),
+        // Locks the sector against the automatic classifier — unless it is
+        // Miscellaneous, which the classifier retries (sectorClassifierService).
+        classificationSource: 'MANUAL',
+        classifiedAt: new Date(),
         // Only fill company/country if the profile has nothing better; a manual
         // sector edit must not clobber a richer profile written by the importer.
         ...(existing?.company ? {} : { company: owned.company }),

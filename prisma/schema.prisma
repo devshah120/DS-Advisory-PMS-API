@@ -1029,6 +1029,15 @@ model InstrumentProfile {
   /// overwrite a considered manual decision.
   reviewedAt DateTime?
 
+  /// Who decided `sector`/`industry`: AUTO_ETF | YAHOO | NSE | MANUAL. A plain
+  /// string, not an enum, so a new source never breaks an older deployed build.
+  /// Null on rows written before the classifier existed: read those through
+  /// classificationSourceOf() (a reviewed row counts as MANUAL).
+  /// See services/sectorClassifierService.ts.
+  classificationSource String?
+  /// When `classificationSource` last decided the sector.
+  classifiedAt         DateTime?
+
   // ── Security-master identity (Corporate Action Engine, PART 46) ───────────
   //
   // A ticker is not an identity: it changes at a rename, and it is REUSED by

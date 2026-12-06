@@ -28,8 +28,18 @@ export const SECTORS = [
   'Real Estate',
   'Technology',
   'Utilities',
+  // Fund categories. A gold ETF has no GICS sector, and filing it under
+  // Miscellaneous hid a deliberate allocation behind a catch-all. The
+  // classifier (services/sectorClassifierService.ts) assigns these; a human can
+  // also pick them.
+  'Precious Metals',
+  'Fixed Income & Cash',
+  'Broad Market ETFs',
   'Miscellaneous',
 ] as const;
+
+/** The deliberate escape hatch, spelled once. */
+export const MISCELLANEOUS: Sector = 'Miscellaneous';
 
 export type Sector = (typeof SECTORS)[number];
 

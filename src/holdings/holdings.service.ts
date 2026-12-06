@@ -8,6 +8,7 @@ import { assertLedgerWritesAllowed } from '../corporate-actions/demerger-lock';
 import * as XLSX from 'xlsx';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { MarketService } from '../market/market.service';
+import { MISCELLANEOUS, isUnclassified } from '../common/sectors';
 import { PortfolioReconstructionService } from '../portfolio-reconstruction/portfolio-reconstruction.service';
 import { HoldingsAsOf, buildHoldingsAsOf } from '../portfolio-reconstruction/holdings-as-of';
 import { CreateHoldingDto } from './dto/create-holding.dto';
@@ -312,12 +313,29 @@ export class HoldingsService {
       where: { clientId_ticker: { clientId, ticker } },
     });
 
+    // The securities master (InstrumentProfile) outranks the trade-time lookup:
+    // a symbol classified once — by hand or by sectorClassifierService — must
+    // land in the same sector for the next client who buys it, and Yahoo
+    // returns nothing at all for an Indian ETF. Only consulted for a new row.
+    const master = existing
+      ? null
+      : await this.prisma.instrumentProfile.findUnique({
+          where: { symbol: ticker },
+          select: { sector: true, industry: true },
+        });
+    // A Miscellaneous master is no better than the lookup, so it does not win.
+    const masterSector =
+      master && !isUnclassified(master.sector) && master.sector !== MISCELLANEOUS ? master : null;
+
     const classified = {
       ...data,
       // Yahoo leaves these blank for ETFs and indices, but the schema (and the
       // sector-exposure grouping) expect a value.
-      sector: data.sector?.trim() || 'Unclassified',
-      industry: data.industry?.trim() || 'Unclassified',
+      sector: masterSector?.sector || data.sector?.trim() || 'Unclassified',
+      industry:
+        (masterSector && !isUnclassified(masterSector.industry) ? masterSector.industry : '') ||
+        data.industry?.trim() ||
+        'Unclassified',
       country: data.country?.trim() || 'Unknown',
       exchange: data.exchange?.trim() || 'Unknown',
     };

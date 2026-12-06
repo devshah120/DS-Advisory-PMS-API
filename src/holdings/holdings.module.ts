@@ -7,11 +7,14 @@ import { HoldingsController } from './holdings.controller';
 import { PrismaModule } from '../common/prisma/prisma.module';
 import { MarketModule } from '../market/market.module';
 import { PortfolioReconstructionModule } from '../portfolio-reconstruction/portfolio-reconstruction.module';
+import { SectorClassifierModule } from '../services/sector-classifier.module';
 
 @Module({
   // PortfolioReconstructionModule supplies the replay the as-of-date statement
   // is built from, so it cannot drift from the one Performance values with.
-  imports: [PrismaModule, MarketModule, PortfolioReconstructionModule],
+  // SectorClassifierModule backs the Sector Allocation "Re-classify Unmapped"
+  // button and registers the weekly retry.
+  imports: [PrismaModule, MarketModule, PortfolioReconstructionModule, SectorClassifierModule],
   controllers: [HoldingsController],
   providers: [HoldingsService, ClassificationService, ContractNoteService, IsinResolverService],
   // IsinResolverService is shared with the tax reports (ISIN, name and ETF

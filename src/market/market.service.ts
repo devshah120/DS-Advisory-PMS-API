@@ -740,6 +740,75 @@ export class MarketService {
     return country ?? '';
   }
 
+  /**
+   * Yahoo's own classification of one symbol: quote type, GICS-style sector and
+   * industry, and the fund category. Null when Yahoo could not be reached or
+   * does not know the symbol. Used by the sector classifier
+   * (services/sectorClassifierService.ts), never by pricing.
+   *
+   * Yahoo types Indian ETFs (HDFCGOLD.NS) as EQUITY, so a caller must not take
+   * `quoteType` alone as proof that a symbol is a company.
+   */
+  async classificationProfile(ticker: string): Promise<{
+    quoteType: string;
+    sector: string;
+    industry: string;
+    name: string;
+    fundCategory: string;
+  } | null> {
+    const session = await this.getSession();
+    if (!session) return null;
+
+    const data = await this.fetchJson(
+      `${YAHOO}/v10/finance/quoteSummary/${encodeURIComponent(ticker)}` +
+        `?modules=assetProfile,quoteType,fundProfile&crumb=${encodeURIComponent(session.crumb)}`,
+      { Cookie: session.cookie },
+    );
+    const result = data?.quoteSummary?.result?.[0];
+    if (!result) {
+      // Same reasoning as fetchCountry: a dead crumb looks like any failure.
+      if (!data) this.session = null;
+      return null;
+    }
+    return {
+      quoteType: String(result.quoteType?.quoteType ?? ''),
+      sector: String(result.assetProfile?.sector ?? ''),
+      industry: String(result.assetProfile?.industry ?? ''),
+      name: String(result.quoteType?.longName ?? result.quoteType?.shortName ?? ''),
+      fundCategory: String(result.fundProfile?.categoryName ?? ''),
+    };
+  }
+
+  /**
+   * NSE's official industry metadata for one listing (bare NSE symbol, e.g.
+   * 'GESHIP'): the four-level macro / sector / industry / basic-industry tree
+   * plus the ISIN. Null when NSE refuses the request or knows no such symbol.
+   *
+   * NSE screens automated traffic and often answers 403, so a null here is
+   * routine and the classifier treats it as "no answer", never as an error.
+   */
+  async nseIndustryInfo(symbol: string): Promise<{
+    macro: string;
+    sector: string;
+    industry: string;
+    basicIndustry: string;
+    isin: string;
+  } | null> {
+    const data = await this.fetchJson(
+      `${NSE}/api/quote-equity?symbol=${encodeURIComponent(symbol)}`,
+      { Referer: `${NSE}/` },
+    );
+    const info = data?.industryInfo;
+    if (!info) return null;
+    return {
+      macro: String(info.macro ?? ''),
+      sector: String(info.sector ?? ''),
+      industry: String(info.industry ?? ''),
+      basicIndustry: String(info.basicIndustry ?? ''),
+      isin: String(data?.info?.isin ?? data?.metadata?.isin ?? ''),
+    };
+  }
+
   private async getSession(): Promise<{ cookie: string; crumb: string } | null> {
     if (this.session && this.session.expiresAt > Date.now()) return this.session;
 

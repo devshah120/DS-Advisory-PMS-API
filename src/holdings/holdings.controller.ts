@@ -23,6 +23,7 @@ import { UpdateHoldingDto } from './dto/update-holding.dto';
 import { UpdateLotDto } from './dto/update-lot.dto';
 import { SetSectorDto } from './dto/set-sector.dto';
 import { ClassificationService } from './classification.service';
+import { SectorClassifierService } from '../services/sectorClassifierService';
 import { ContractNoteService } from './contract-note/contract-note.service';
 import { CommitContractNoteDto } from './dto/commit-contract-note.dto';
 import { parseMarket } from '../common/market-scope';
@@ -49,6 +50,7 @@ export class HoldingsController {
   constructor(
     private holdingsService: HoldingsService,
     private classification: ClassificationService,
+    private sectorClassifier: SectorClassifierService,
     private contractNotes: ContractNoteService,
   ) {}
 
@@ -173,6 +175,19 @@ export class HoldingsController {
     @Req() req: AuthedRequest,
   ) {
     return this.classification.setSector(symbol, dto.sector, req.user);
+  }
+
+  /**
+   * Re-run the automatic classifier over the caller's unmapped symbols
+   * (Miscellaneous or no sector) — the Sector Allocation page's
+   * "Re-classify Unmapped" button. Manual sectors are never touched.
+   */
+  @Post('classification/reclassify-unmapped')
+  reclassifyUnmapped(@Req() req: AuthedRequest, @Query('market') market?: string) {
+    return this.sectorClassifier.reclassifyForActor(
+      req.user,
+      market ? parseMarket(market) : undefined,
+    );
   }
 
   /**
