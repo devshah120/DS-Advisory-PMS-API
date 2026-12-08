@@ -29,6 +29,9 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       // before this claim existed simply have no key, which reads as null and
       // scopes that (staff) session correctly.
       clientId: payload.clientId ?? null,
+      // Set only on a token a Super Admin took to act as this user. Who they
+      // are is kept so the session can be told apart and audited.
+      impersonatorId: payload.imp ?? null,
     };
   }
 }

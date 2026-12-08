@@ -53,8 +53,13 @@ export class SeatLockInterceptor implements NestInterceptor {
 
   async intercept(context: ExecutionContext, next: CallHandler): Promise<Observable<unknown>> {
     if (context.getType() !== 'http') return next.handle();
-    const user = context.switchToHttp().getRequest()?.user as { id?: string; role?: string } | undefined;
+    const user = context.switchToHttp().getRequest()?.user as
+      | { id?: string; role?: string; impersonatorId?: string | null }
+      | undefined;
     if (!user?.id || !user.role || !SEAT_ROLES.has(user.role)) return next.handle();
+    // A Super Admin acting as the manager is still the admin, whose access no
+    // seat governs: they may need to look at a lapsed manager's book.
+    if (user.impersonatorId) return next.handle();
 
     const allowed = this.reflector.getAllAndOverride<boolean | undefined>(ALLOW_LAPSED_KEY, [
       context.getHandler(),

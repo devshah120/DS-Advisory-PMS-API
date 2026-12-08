@@ -4,8 +4,13 @@ import {
   Body,
   HttpCode,
   HttpStatus,
+  Param,
   Req,
+  UseGuards,
 } from '@nestjs/common';
+import { Role } from '@prisma/client';
+import { JwtAuthGuard } from './jwt-auth.guard';
+import { Roles, RolesGuard } from '../common/auth/roles.guard';
 import { AuthService, RequestContext } from './auth.service';
 import { LoginDto } from './dto/login.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
@@ -59,6 +64,19 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   async logout(@Body('refreshToken') refreshToken: string) {
     return this.authService.logout(refreshToken);
+  }
+
+  /**
+   * Super Admin only. Returns an access token for the target manager. A token
+   * that is itself impersonating carries the manager's role, so RolesGuard
+   * refuses it here: impersonation cannot be chained.
+   */
+  @Post('impersonate/:userId')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.SUPER_ADMIN)
+  async impersonate(@Param('userId') userId: string, @Req() req: any) {
+    return this.authService.impersonate(req.user.id, userId);
   }
 
   @Post('forgot-password')

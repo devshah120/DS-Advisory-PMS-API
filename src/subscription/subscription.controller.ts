@@ -5,6 +5,7 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { Roles, RolesGuard } from '../common/auth/roles.guard';
 import { SubscriptionService } from './subscription.service';
 import { UpdateSettingsDto } from './dto/update-settings.dto';
+import { NotWhileImpersonating } from '../auth/impersonation';
 import { AllowLapsedSeat } from './seat-lock.interceptor';
 import { SeatPaymentService } from './seat-payment.service';
 
@@ -48,11 +49,14 @@ export class MySeatController {
   @Get()
   async mySeat(@Req() req: any) {
     await this.payments.settlePending(req.user.id).catch((): void => undefined);
-    return this.subscriptions.mySeat(req.user.id, req.user.role);
+    const seat = await this.subscriptions.mySeat(req.user.id, req.user.role);
+    // Mirrors SeatLockInterceptor: an impersonating Super Admin is never locked out.
+    return req.user.impersonatorId ? { ...seat, locked: false, checkout: { ...seat.checkout, enabled: false } } : seat;
   }
 
   /** Opens a Razorpay order for the chosen plan. */
   @Post('checkout')
+  @NotWhileImpersonating()
   @HttpCode(HttpStatus.OK)
   startCheckout(@Req() req: any, @Body() dto: CheckoutDto) {
     return this.payments.start(req.user.id, dto.cycle);
@@ -60,12 +64,14 @@ export class MySeatController {
 
   /** Checkout's reply. Returns the seat as it stands after the payment. */
   @Post('checkout/confirm')
+  @NotWhileImpersonating()
   @HttpCode(HttpStatus.OK)
   confirmCheckout(@Req() req: any, @Body() dto: ConfirmCheckoutDto) {
     return this.payments.confirm(req.user.id, dto);
   }
 
   @Post('renewal-request')
+  @NotWhileImpersonating()
   @HttpCode(HttpStatus.OK)
   requestRenewal(@Req() req: any, @Body() dto: RenewalRequestDto) {
     return this.subscriptions.requestRenewal(req.user.id, dto.cycle ?? 'MONTHLY');

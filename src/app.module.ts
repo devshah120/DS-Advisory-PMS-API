@@ -28,6 +28,7 @@ import { ReconciliationModule } from './reconciliation/reconciliation.module';
 import { MarketScannerModule } from './market-scanner/market-scanner.module';
 import { ZerodhaModule } from './broker/zerodha/zerodha.module';
 import { SeatLockInterceptor } from './subscription/seat-lock.interceptor';
+import { ImpersonationInterceptor } from './auth/impersonation';
 
 @Module({
   imports: [
@@ -73,6 +74,11 @@ import { SeatLockInterceptor } from './subscription/seat-lock.interceptor';
   ],
   // Closes the API to a manager whose seat lapsed. Global, so no controller
   // can forget it; see SeatLockInterceptor for what it lets through.
-  providers: [{ provide: APP_INTERCEPTOR, useClass: SeatLockInterceptor }],
+  providers: [
+    { provide: APP_INTERCEPTOR, useClass: SeatLockInterceptor },
+    // Keeps a Super Admin acting as a manager out of that person's own
+    // password, 2FA, devices and payments. See auth/impersonation.ts.
+    { provide: APP_INTERCEPTOR, useClass: ImpersonationInterceptor },
+  ],
 })
 export class AppModule {}

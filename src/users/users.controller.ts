@@ -15,6 +15,7 @@ import { Role } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { Roles, RolesGuard } from '../common/auth/roles.guard';
 import { AllowLapsedSeat } from '../subscription/seat-lock.interceptor';
+import { NotWhileImpersonating } from '../auth/impersonation';
 import { UsersService } from './users.service';
 import { SecurityService } from './security.service';
 import { UpdateProfileDto } from './dto/update-profile.dto';
@@ -66,6 +67,7 @@ export class UsersController {
     return this.usersService.getProfile(this.userId(req));
   }
 
+  @NotWhileImpersonating()
   @Patch('me')
   updateProfile(@Req() req: any, @Body() dto: UpdateProfileDto) {
     return this.usersService.updateProfile(this.userId(req), dto);
@@ -91,6 +93,7 @@ export class UsersController {
     return this.usersService.updateNotifications(this.userId(req), dto);
   }
 
+  @NotWhileImpersonating()
   @Post('me/password')
   @HttpCode(HttpStatus.OK)
   changePassword(@Req() req: any, @Body() dto: ChangePasswordDto) {
@@ -105,6 +108,7 @@ export class UsersController {
   }
 
   /** Mints a secret and QR code. Does not enable anything on its own. */
+  @NotWhileImpersonating()
   @Post('me/2fa/setup')
   @HttpCode(HttpStatus.OK)
   startTwoFactorSetup(@Req() req: any) {
@@ -112,18 +116,21 @@ export class UsersController {
   }
 
   /** Verifies the first code, then turns the factor on and returns recovery codes. */
+  @NotWhileImpersonating()
   @Post('me/2fa/confirm')
   @HttpCode(HttpStatus.OK)
   confirmTwoFactor(@Req() req: any, @Body() dto: ConfirmTwoFactorDto) {
     return this.securityService.confirmTwoFactorSetup(this.userId(req), dto.code);
   }
 
+  @NotWhileImpersonating()
   @Post('me/2fa/disable')
   @HttpCode(HttpStatus.OK)
   disableTwoFactor(@Req() req: any, @Body() dto: PasswordConfirmDto) {
     return this.securityService.disableTwoFactor(this.userId(req), dto.password);
   }
 
+  @NotWhileImpersonating()
   @Post('me/2fa/recovery-codes')
   @HttpCode(HttpStatus.OK)
   regenerateRecoveryCodes(@Req() req: any, @Body() dto: PasswordConfirmDto) {
@@ -144,6 +151,7 @@ export class UsersController {
   }
 
   /** Signs out every device except the one making the request. */
+  @NotWhileImpersonating()
   @Delete('me/sessions')
   revokeOtherSessions(@Req() req: any) {
     return this.securityService.revokeOtherSessions(
@@ -152,6 +160,7 @@ export class UsersController {
     );
   }
 
+  @NotWhileImpersonating()
   @Delete('me/sessions/:id')
   revokeSession(@Req() req: any, @Param('id') id: string) {
     return this.securityService.revokeSession(this.userId(req), id);

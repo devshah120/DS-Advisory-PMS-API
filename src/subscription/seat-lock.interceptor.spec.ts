@@ -35,6 +35,14 @@ describe('SeatLockInterceptor', () => {
     expect((error as HttpException).getResponse()).toMatchObject({ code: 'SEAT_LAPSED', status: 'EXPIRED' });
   });
 
+  it('lets a Super Admin impersonating a lapsed manager through', async () => {
+    const { interceptor, findUnique } = setup({ role: 'PORTFOLIO_MANAGER', subscriptionStatus: 'CANCELLED', trialEndsAt: null, currentPeriodEnd: null });
+    await expect(
+      interceptor.intercept(ctx({ id: 'pm', role: 'PORTFOLIO_MANAGER', impersonatorId: 'admin' }), next),
+    ).resolves.toBeDefined();
+    expect(findUnique).not.toHaveBeenCalled();
+  });
+
   it('lets a manager inside a trial through', async () => {
     const { interceptor } = setup({ role: 'PORTFOLIO_MANAGER', subscriptionStatus: 'TRIALING', trialEndsAt: future, currentPeriodEnd: null });
     await expect(interceptor.intercept(ctx({ id: 'pm', role: 'PORTFOLIO_MANAGER' }), next)).resolves.toBeDefined();

@@ -1,6 +1,8 @@
 import {
   BadRequestException,
   Injectable,
+  Logger,
+  NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
@@ -35,6 +37,15 @@ const TWO_FACTOR_CHALLENGE_TTL = '5m';
  */
 const TWO_FACTOR_PURPOSE = '2fa_challenge';
 
+/**
+ * How long a Super Admin's "act as" token lasts. It has no refresh token and
+ * no session row, so it simply ends; the app then returns to the admin.
+ */
+const IMPERSONATION_TTL_SECONDS = 2 * 60 * 60;
+
+/** The logins a Super Admin may act as: the managers whose books they oversee. */
+const IMPERSONATABLE_ROLES = new Set(['PORTFOLIO_MANAGER', 'RESEARCH_ANALYST']);
+
 /** Details of the calling device, passed down from the controller. */
 export interface RequestContext {
   userAgent?: string;
@@ -43,6 +54,8 @@ export interface RequestContext {
 
 @Injectable()
 export class AuthService {
+  private readonly logger = new Logger(AuthService.name);
+
   constructor(
     private prisma: PrismaService,
     private jwtService: JwtService,
@@ -167,6 +180,42 @@ export class AuthService {
     }
 
     return this.generateTokens(user, context);
+  }
+
+  /**
+   * Lets a Super Admin act as a manager without their password.
+   *
+   * The token is an ordinary access token for the manager plus an `imp` claim
+   * naming the admin. It carries no refresh token and records no session, so
+   * it never shows in the manager's device list and cannot outlive its two
+   * hours. Routes marked NotWhileImpersonating (password, 2FA, devices,
+   * payment) refuse it. Every start is logged with both ids.
+   */
+  async impersonate(adminId: string, targetId: string) {
+    if (adminId === targetId) throw new BadRequestException('You are already signed in as yourself');
+    const target = await this.prisma.user.findUnique({ where: { id: targetId } });
+    if (!target) throw new NotFoundException('User not found');
+    if (!IMPERSONATABLE_ROLES.has(target.role)) {
+      throw new BadRequestException('Only Portfolio Manager and Research Analyst logins can be impersonated');
+    }
+    this.assertActive(target);
+
+    const accessToken = this.jwtService.sign(
+      { sub: target.id, email: target.email, role: target.role, clientId: null, imp: adminId },
+      { expiresIn: IMPERSONATION_TTL_SECONDS },
+    );
+    this.logger.log(`Super Admin ${adminId} started impersonating ${target.id} (${target.email})`);
+    return {
+      accessToken,
+      expiresAt: new Date(Date.now() + IMPERSONATION_TTL_SECONDS * 1000),
+      user: {
+        id: target.id,
+        email: target.email,
+        firstName: target.firstName,
+        lastName: target.lastName,
+        role: target.role,
+      },
+    };
   }
 
   async validateUser(email: string, password: string) {
