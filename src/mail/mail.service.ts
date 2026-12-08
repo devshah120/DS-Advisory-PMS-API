@@ -83,4 +83,38 @@ export class MailService {
       throw err;
     }
   }
+
+  /** Tells the Super Admins that a locked manager wants their seat renewed. */
+  async sendRenewalRequest(
+    to: string[],
+    m: { name: string; email: string; status: string; cycle: 'MONTHLY' | 'YEARLY'; amount: number; currency: string },
+  ): Promise<void> {
+    if (to.length === 0) return;
+    const escape = (v: string) =>
+      v.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+    const plan = `${m.cycle === 'YEARLY' ? 'Yearly' : 'Monthly'}, ${m.currency} ${m.amount.toLocaleString('en-IN')}`;
+    const state = m.status.replace('_', ' ').toLowerCase();
+    const subject = `Renewal request: ${m.name}`;
+    const text =
+      `${m.name} (${m.email}) asked to renew their seat, which is ${state}. ` +
+      `Plan asked for: ${plan}. Renew it under Subscription > Manager Seats with Extend or Mark paid.`;
+    const html = `
+      <div style="font-family:Segoe UI,Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#1a1a2e">
+        <h2 style="margin:0 0 8px;font-size:20px">Renewal request</h2>
+        <p style="margin:0 0 16px;color:#555;font-size:14px">
+          <strong>${escape(m.name)}</strong> (${escape(m.email)}) asked to renew their seat, which is ${escape(state)}.
+        </p>
+        <p style="margin:0 0 16px;font-size:14px">Plan asked for: <strong>${escape(plan)}</strong></p>
+        <p style="margin:0;color:#888;font-size:13px">
+          Renew it under Subscription &gt; Manager Seats with Extend or Mark paid. The app opens for them on their next click.
+        </p>
+      </div>`;
+    try {
+      await this.getTransporter().sendMail({ from: this.from(), to, subject, text, html });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.error(`Failed to send renewal request for ${m.email}: ${message}`);
+      throw err;
+    }
+  }
 }

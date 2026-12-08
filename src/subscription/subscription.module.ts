@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../common/prisma/prisma.module';
-import { SubscriptionController } from './subscription.controller';
+import { MailModule } from '../mail/mail.module';
+import { MySeatController, SubscriptionController } from './subscription.controller';
 import { SubscriptionService } from './subscription.service';
 
 /**
@@ -8,8 +9,8 @@ import { SubscriptionService } from './subscription.service';
  * Portfolio Manager has to read `trialDays` to stamp the new seat's trial.
  */
 @Module({
-  imports: [PrismaModule],
-  controllers: [SubscriptionController],
+  imports: [PrismaModule, MailModule],
+  controllers: [SubscriptionController, MySeatController],
   providers: [SubscriptionService],
   exports: [SubscriptionService],
 })

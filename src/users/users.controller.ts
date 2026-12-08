@@ -14,6 +14,7 @@ import {
 import { Role } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { Roles, RolesGuard } from '../common/auth/roles.guard';
+import { AllowLapsedSeat } from '../subscription/seat-lock.interceptor';
 import { UsersService } from './users.service';
 import { SecurityService } from './security.service';
 import { UpdateProfileDto } from './dto/update-profile.dto';
@@ -31,9 +32,14 @@ import { AdminUpdateUserDto } from './dto/admin-update-user.dto';
  *
  * The staff-management routes at the bottom are the exception: they take a
  * target id, and are restricted to SUPER_ADMIN by `RolesGuard`.
+ *
+ * Open to a lapsed seat: a locked manager can still see and look after their
+ * own account (profile, password, 2FA, sessions). The admin routes stay closed
+ * to them anyway, by role.
  */
 @Controller('users')
 @UseGuards(JwtAuthGuard, RolesGuard)
+@AllowLapsedSeat()
 export class UsersController {
   constructor(
     private usersService: UsersService,

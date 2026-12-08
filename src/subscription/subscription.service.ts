@@ -1,8 +1,21 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Role, SubscriptionStatus } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { decryptSecret, encryptSecret, lastFour } from '../common/crypto.util';
+import { MailService } from '../mail/mail.service';
 import { UpdateSettingsDto } from './dto/update-settings.dto';
+import { forgetSeat } from './seat-lock.interceptor';
+import {
+  SEAT_ROLES,
+  SeatDates,
+  effectiveSeatStatus,
+  isSeatLocked,
+  seatDaysRemaining,
+  seatDeadline,
+} from './seat-status';
+
+/** One renewal email per manager per day, however often the button is pressed. */
+const RENEWAL_REQUEST_GAP_MS = 24 * 60 * 60 * 1000;
 
 /** The singleton row's fixed id — see the AppSetting schema note. */
 const SETTINGS_ID = 'app';
@@ -28,7 +41,12 @@ export interface AppSettingsView {
 
 @Injectable()
 export class SubscriptionService {
-  constructor(private prisma: PrismaService) {}
+  private readonly logger = new Logger(SubscriptionService.name);
+
+  constructor(
+    private prisma: PrismaService,
+    private mail: MailService,
+  ) {}
 
   /**
    * The settings row, created with defaults on first read.
@@ -159,6 +177,8 @@ export class SubscriptionService {
         trialEndsAt: true,
         currentPeriodEnd: true,
         billingCycle: true,
+        renewalRequestedAt: true,
+        renewalRequestedCycle: true,
         createdAt: true,
       },
       orderBy: { createdAt: 'desc' },
@@ -176,61 +196,101 @@ export class SubscriptionService {
         currentPeriodEnd: u.currentPeriodEnd,
         billingCycle: u.billingCycle,
         daysRemaining: this.daysRemaining(u, effective),
+        renewalRequestedAt: u.renewalRequestedAt,
+        renewalRequestedCycle: u.renewalRequestedCycle,
         createdAt: u.createdAt,
       };
     });
   }
 
-  /**
-   * Derives the status the dates actually imply.
-   *
-   * Order matters: CANCELLED is an administrative decision and outranks any
-   * date, so it is checked before the expiry arithmetic.
-   */
-  private effectiveStatus(u: {
-    subscriptionStatus: SubscriptionStatus | null;
-    trialEndsAt: Date | null;
-    currentPeriodEnd: Date | null;
-  }): SubscriptionStatus | null {
-    if (!u.subscriptionStatus) return null;
-    if (u.subscriptionStatus === SubscriptionStatus.CANCELLED) return u.subscriptionStatus;
-
-    const now = new Date();
-
-    if (u.subscriptionStatus === SubscriptionStatus.TRIALING) {
-      if (u.trialEndsAt && u.trialEndsAt.getTime() < now.getTime()) {
-        return SubscriptionStatus.EXPIRED;
-      }
-      return SubscriptionStatus.TRIALING;
-    }
-
-    if (u.subscriptionStatus === SubscriptionStatus.ACTIVE) {
-      if (u.currentPeriodEnd && u.currentPeriodEnd.getTime() < now.getTime()) {
-        return SubscriptionStatus.PAST_DUE;
-      }
-      return SubscriptionStatus.ACTIVE;
-    }
-
-    return u.subscriptionStatus;
+  private effectiveStatus(u: SeatDates): SubscriptionStatus | null {
+    return effectiveSeatStatus(u);
   }
 
-  /** Whole days left on whichever window applies; null when nothing is running. */
-  private daysRemaining(
-    u: { trialEndsAt: Date | null; currentPeriodEnd: Date | null },
-    status: SubscriptionStatus | null
-  ): number | null {
-    const deadline =
-      status === SubscriptionStatus.TRIALING
-        ? u.trialEndsAt
-        : status === SubscriptionStatus.ACTIVE
-          ? u.currentPeriodEnd
-          : null;
+  private daysRemaining(u: SeatDates, status: SubscriptionStatus | null): number | null {
+    return seatDaysRemaining(u, status);
+  }
 
-    if (!deadline) return null;
+  /**
+   * The caller's own seat and the plan's prices: everything the renewal
+   * screen shows. Open to a lapsed seat, which is the point of it.
+   */
+  async mySeat(userId: string, role: string) {
+    const [user, plan] = await Promise.all([
+      this.prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          subscriptionStatus: true,
+          trialEndsAt: true,
+          currentPeriodEnd: true,
+          billingCycle: true,
+          renewalRequestedAt: true,
+        },
+      }),
+      this.loadRaw(),
+    ]);
+    const status = user ? effectiveSeatStatus(user) : null;
+    return {
+      status,
+      locked: isSeatLocked(role, status),
+      hasSeat: SEAT_ROLES.has(role) && !!status,
+      trialEndsAt: user?.trialEndsAt ?? null,
+      currentPeriodEnd: user?.currentPeriodEnd ?? null,
+      endedAt: user ? seatDeadline(user, status) : null,
+      daysRemaining: user ? seatDaysRemaining(user, status) : null,
+      billingCycle: user?.billingCycle ?? null,
+      renewalRequestedAt: user?.renewalRequestedAt ?? null,
+      plan: { monthlyAmount: plan.monthlyAmount, yearlyAmount: plan.yearlyAmount, currency: plan.currency },
+    };
+  }
 
-    const ms = deadline.getTime() - Date.now();
-    // Ceil, so "expires in 4 hours" reads as 1 day left rather than 0.
-    return Math.max(0, Math.ceil(ms / 86_400_000));
+  /**
+   * A lapsed manager asks to be renewed. There is no online checkout yet, so a
+   * Super Admin renews by hand (Extend or Mark paid); this tells them who is
+   * waiting. The request is recorded even when the email cannot be sent, so
+   * the Manager Seats tab still shows it.
+   */
+  async requestRenewal(userId: string, cycle: 'MONTHLY' | 'YEARLY') {
+    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    if (!user) throw new NotFoundException(`User ${userId} not found`);
+    const status = effectiveSeatStatus(user);
+    if (!SEAT_ROLES.has(user.role) || !status) {
+      throw new BadRequestException('This login has no subscription to renew');
+    }
+    const last = user.renewalRequestedAt?.getTime() ?? 0;
+    if (Date.now() - last < RENEWAL_REQUEST_GAP_MS) {
+      return { requestedAt: user.renewalRequestedAt, emailed: false, repeated: true };
+    }
+
+    const requestedAt = new Date();
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { renewalRequestedAt: requestedAt, renewalRequestedCycle: cycle },
+    });
+
+    const admins = await this.prisma.user.findMany({
+      where: { role: Role.SUPER_ADMIN, active: true },
+      select: { email: true },
+    });
+    const plan = await this.loadRaw();
+    let emailed = false;
+    try {
+      await this.mail.sendRenewalRequest(
+        admins.map((a) => a.email),
+        {
+          name: `${user.firstName} ${user.lastName}`.trim(),
+          email: user.email,
+          status,
+          cycle,
+          amount: cycle === 'YEARLY' ? plan.yearlyAmount : plan.monthlyAmount,
+          currency: plan.currency,
+        },
+      );
+      emailed = admins.length > 0;
+    } catch (error) {
+      this.logger.warn(`Renewal request from ${user.email} recorded but not emailed: ${(error as Error).message}`);
+    }
+    return { requestedAt, emailed, repeated: false };
   }
 
   /**
@@ -270,7 +330,14 @@ export class SubscriptionService {
       }
     }
 
+    // A renewal answers the manager's request, so the request is cleared with it.
+    if (data.subscriptionStatus === SubscriptionStatus.ACTIVE || data.subscriptionStatus === SubscriptionStatus.TRIALING) {
+      data.renewalRequestedAt = null;
+      data.renewalRequestedCycle = null;
+    }
     await this.prisma.user.update({ where: { id: userId }, data });
+    // Opens (or closes) the app on the manager's very next request.
+    forgetSeat(userId);
     return { ok: true };
   }
 }

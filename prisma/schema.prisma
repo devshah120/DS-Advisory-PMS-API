@@ -93,6 +93,10 @@ model User {
   /// Paid access runs to here. Extended by the webhook on each capture.
   currentPeriodEnd   DateTime?
   billingCycle       BillingCycle?
+  /// When a locked manager last pressed "Request renewal", and the plan they
+  /// asked for. Cleared when a Super Admin renews the seat.
+  renewalRequestedAt    DateTime?
+  renewalRequestedCycle BillingCycle?
 
   /// Razorpay's customer/subscription handles, when the manager has paid at
   /// least once. Null for a manager still inside their trial.

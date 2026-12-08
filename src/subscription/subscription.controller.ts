@@ -1,9 +1,40 @@
-import { Body, Controller, Get, Param, Patch, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { IsIn, IsOptional } from 'class-validator';
 import { Role, SubscriptionStatus } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { Roles, RolesGuard } from '../common/auth/roles.guard';
 import { SubscriptionService } from './subscription.service';
 import { UpdateSettingsDto } from './dto/update-settings.dto';
+import { AllowLapsedSeat } from './seat-lock.interceptor';
+
+class RenewalRequestDto {
+  @IsOptional()
+  @IsIn(['MONTHLY', 'YEARLY'])
+  cycle?: 'MONTHLY' | 'YEARLY';
+}
+
+/**
+ * The caller's own seat. Any signed-in login may read it, and a lapsed one
+ * especially: it is what the renewal screen is built from. Declared before
+ * SubscriptionController only for readability; the paths do not overlap.
+ */
+@Controller('subscription/me')
+@UseGuards(JwtAuthGuard)
+@AllowLapsedSeat()
+export class MySeatController {
+  constructor(private subscriptions: SubscriptionService) {}
+
+  @Get()
+  mySeat(@Req() req: any) {
+    return this.subscriptions.mySeat(req.user.id, req.user.role);
+  }
+
+  @Post('renewal-request')
+  @HttpCode(HttpStatus.OK)
+  requestRenewal(@Req() req: any, @Body() dto: RenewalRequestDto) {
+    return this.subscriptions.requestRenewal(req.user.id, dto.cycle ?? 'MONTHLY');
+  }
+}
 
 /**
  * Seat plan and payment configuration. SUPER_ADMIN only, at the controller
