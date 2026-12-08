@@ -291,6 +291,36 @@ export interface SchemeMatch {
 /** The similarity a name must reach to be resolved without a human. */
 export const MATCH_THRESHOLD = 0.8;
 
+/** How far a statement's value per unit may sit from the plan's NAV (a few days' drift). */
+export const NAV_FIT_TOLERANCE = 0.04;
+/** How much farther every other plan must be before the closest one is taken. */
+export const NAV_FIT_GAP = 0.05;
+
+/**
+ * Settles a plan the name left open, from the statement's own numbers: its
+ * current value ÷ units is the NAV it was valued at. The Direct and Regular
+ * plans of an established scheme sit 5–20% apart ("Nippon India Small Cap Fund
+ * Growth" valued at 181.75 a unit: Regular 183.29, Direct 207.49), so a value
+ * within a few percent of one plan and well clear of the rest names the plan.
+ * Null when nothing is that close, or two plans are (a young scheme, where the
+ * expense gap has not opened yet): those still go to the reviewer.
+ */
+export function pickPlanByNav<T extends { schemeCode: string; nav: number | null }>(
+  candidates: T[],
+  impliedNav: number,
+): { scheme: T; off: number } | null {
+  if (!(impliedNav > 0)) return null;
+  const seen = new Set<string>();
+  const fits = candidates
+    .filter((c) => c.nav !== null && c.nav > 0 && !seen.has(c.schemeCode) && seen.add(c.schemeCode))
+    .map((c) => ({ scheme: c, off: Math.abs((c.nav as number) - impliedNav) / impliedNav }))
+    .sort((a, b) => a.off - b.off);
+  if (fits.length < 2) return null;
+  const [best, next] = fits;
+  if (best.off > NAV_FIT_TOLERANCE || next.off - best.off < NAV_FIT_GAP) return null;
+  return best;
+}
+
 /**
  * Resolves a scheme name to the AMFI plan it most likely is.
  *

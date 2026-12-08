@@ -8,7 +8,7 @@ import { istDay } from '../../holdings/ledger-replay';
 import { BulkImportRowResult, BulkImportSummary } from '../../holdings/dto/bulk-import-result.dto';
 import { TransactionsService } from '../../transactions/transactions.service';
 import { AmfiService } from '../../market/amfi/amfi.service';
-import { AmfiScheme, MATCH_THRESHOLD } from '../../market/amfi/amfi-master';
+import { AmfiScheme, MATCH_THRESHOLD, pickPlanByNav } from '../../market/amfi/amfi-master';
 import { CommitMutualFundsDto, MutualFundRowDto } from './dto/commit-mutual-funds.dto';
 import {
   ColumnMapping,
@@ -60,7 +60,8 @@ export interface MfPreviewRow extends Omit<StatementRow, 'isin'> {
   /** ISIN as printed on the statement, before resolution. */
   statementIsin: string | null;
   resolvedName: string | null;
-  resolution: 'isin' | 'amfi-code' | 'name' | 'ambiguous' | 'unresolved';
+  /** `nav`: the name left the plan open and the statement's value per unit settled it. */
+  resolution: 'isin' | 'amfi-code' | 'name' | 'nav' | 'ambiguous' | 'unresolved';
   matchScore: number | null;
   alternatives: SchemeOption[];
   latestNav: number | null;
@@ -102,6 +103,12 @@ function fileKindOf(name: string, mime: string | undefined): FileKind | null {
   if (ext === 'csv' || ext === 'txt' || mime === 'text/csv') return 'csv';
   if (['xlsx', 'xls', 'xlsm', 'ods'].includes(ext)) return 'xlsx';
   return null;
+}
+
+/** "Direct", "Regular" or the plan's name, for a note a reviewer reads. */
+function planLabel(name: string): string {
+  const plan = /\b(direct|regular)\b/i.exec(name)?.[1];
+  return plan ? plan[0].toUpperCase() + plan.slice(1).toLowerCase() : name;
 }
 
 function toOption(s: AmfiScheme, isin?: string): SchemeOption {
@@ -210,7 +217,9 @@ export class MutualFundImportService {
       );
     }
 
-    const resolved = await this.resolve(rows);
+    const statementDate =
+      (statementPeriod?.to ? parseStatementDate(statementPeriod.to) : null) ?? statementAsOf;
+    const resolved = await this.resolve(rows, statementDate);
     const sequences = assignSequence(resolved);
     let previewRows: MfPreviewRow[] = resolved.map(
       (r, i): MfPreviewRow => ({ ...r, seq: sequences[i], duplicate: null }),
@@ -300,8 +309,14 @@ export class MutualFundImportService {
    * Resolves each row to an AMFI plan: by the ISIN printed on it, else by its
    * AMFI code, else by fuzzy-matching its name against the master list (at
    * least 80% similar, plan and option agreeing where the name states them).
+   * A name that leaves the plan open ("… Small Cap Fund Growth", no Direct or
+   * Regular) is settled by the row's value per unit where that points at one
+   * plan's NAV; otherwise the reviewer confirms it.
    */
-  private async resolve(rows: StatementRow[]): Promise<Omit<MfPreviewRow, 'seq' | 'duplicate'>[]> {
+  private async resolve(
+    rows: StatementRow[],
+    statementDate: string | null,
+  ): Promise<Omit<MfPreviewRow, 'seq' | 'duplicate'>[]> {
     await this.amfi.getMaster();
     const byName = new Map<string, Awaited<ReturnType<AmfiService['matchName']>>>();
 
@@ -353,21 +368,23 @@ export class MutualFundImportService {
       const match = byName.get(key);
 
       if (match && match.scheme.isins.length) {
-        const ambiguous = match.ambiguous;
+        const candidates = [match.scheme, ...match.alternatives].filter((s) => s.isins.length);
+        const byNav = match.ambiguous ? this.planByValue(r, candidates, statementDate) : null;
+        const chosen = byNav?.scheme ?? match.scheme;
+        const ambiguous = match.ambiguous && !byNav;
         out.push({
           ...base,
-          isin: match.scheme.isins[0],
-          resolution: ambiguous ? 'ambiguous' : 'name',
-          resolvedName: match.scheme.name,
+          isin: chosen.isins[0],
+          resolution: byNav ? 'nav' : ambiguous ? 'ambiguous' : 'name',
+          resolvedName: chosen.name,
           matchScore: match.score,
-          latestNav: match.scheme.nav,
-          category: match.scheme.category,
-          alternatives: [match.scheme, ...match.alternatives]
-            .filter((s) => s.isins.length)
-            .map((s) => toOption(s)),
+          latestNav: chosen.nav,
+          category: chosen.category,
+          alternatives: candidates.map((s) => toOption(s)),
           issues: ambiguous
             ? [...r.issues, 'The statement does not say which plan or option — confirm the scheme']
             : r.issues,
+          notes: byNav ? [...r.notes, byNav.note] : r.notes,
           include: r.include && !ambiguous,
         });
         continue;
@@ -385,6 +402,41 @@ export class MutualFundImportService {
       });
     }
     return out;
+  }
+
+  /**
+   * The plan a row's own value per unit points at, when its name left the
+   * plan open. It is compared with AMFI's latest NAV, so a statement dated
+   * more than ten days from that NAV is left to the reviewer: a year's market
+   * move could make the Direct plan's old NAV look like today's Regular one.
+   * An undated export (Groww, Kuvera) is taken as current; the note shows the
+   * numbers, so the reviewer can still see why the plan was chosen.
+   */
+  private planByValue(
+    r: StatementRow,
+    candidates: AmfiScheme[],
+    statementDate: string | null,
+  ): { scheme: AmfiScheme; note: string } | null {
+    if (!r.units || !r.currentValue || r.units <= 0 || r.currentValue <= 0) return null;
+    const valuedOn = r.date ?? statementDate;
+    const navDate = candidates.find((c) => c.navDate)?.navDate ?? null;
+    if (valuedOn && navDate) {
+      const days = Math.abs(Date.parse(navDate) - Date.parse(valuedOn)) / 86_400_000;
+      if (!(days <= 10)) return null;
+    }
+    const implied = r.currentValue / r.units;
+    const fit = pickPlanByNav(candidates, implied);
+    if (!fit) return null;
+    const others = candidates
+      .filter((c) => c.schemeCode !== fit.scheme.schemeCode && c.nav !== null)
+      .map((c) => `${planLabel(c.name)} ${c.nav!.toFixed(2)}`)
+      .join(', ');
+    return {
+      scheme: fit.scheme,
+      note:
+        `${planLabel(fit.scheme.name)} plan, from the statement's value: ${implied.toFixed(2)} a unit ` +
+        `against its NAV of ${fit.scheme.nav!.toFixed(2)}${others ? ` (${others})` : ''}`,
+    };
   }
 
   /** Marks rows a named client's ledger already has, so the preview can grey them. */
