@@ -32,6 +32,9 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       // Set only on a token a Super Admin took to act as this user. Who they
       // are is kept so the session can be told apart and audited.
       impersonatorId: payload.imp ?? null,
+      // Books the login is limited to, or null for every book. See
+      // common/ownership-scope.ts, which narrows client queries by it.
+      markets: Array.isArray(payload.mkts) && payload.mkts.length ? payload.mkts : null,
     };
   }
 }

@@ -10,6 +10,7 @@ import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import { UAParser } from 'ua-parser-js';
 import { PrismaService } from '../common/prisma/prisma.service';
+import { booksClaim } from '../common/market-access';
 import { MailService } from '../mail/mail.service';
 import { SecurityService } from '../users/security.service';
 import { LoginDto } from './dto/login.dto';
@@ -201,7 +202,7 @@ export class AuthService {
     this.assertActive(target);
 
     const accessToken = this.jwtService.sign(
-      { sub: target.id, email: target.email, role: target.role, clientId: null, imp: adminId },
+      { sub: target.id, email: target.email, role: target.role, clientId: null, mkts: booksClaim(target.markets), imp: adminId },
       { expiresIn: IMPERSONATION_TTL_SECONDS },
     );
     this.logger.log(`Super Admin ${adminId} started impersonating ${target.id} (${target.email})`);
@@ -393,6 +394,9 @@ export class AuthService {
       // JWT: a client id is not a secret to the client it belongs to, and the
       // claim is signed, so it cannot be swapped for another mandate's id.
       clientId: user.clientId ?? null,
+      // The books a manager is limited to; absent when they may use every book.
+      // Re-read from the row on every refresh, like the role.
+      mkts: booksClaim(user.markets),
     };
 
     const accessToken = this.jwtService.sign(payload);

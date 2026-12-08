@@ -43,6 +43,11 @@ export interface Actor {
   role: Role | string;
   /** Set only for a client-portal login (role VIEWER) — see User.clientId. */
   clientId?: string | null;
+  /**
+   * The books a manager is limited to (User.markets, via the `mkts` token
+   * claim). Null or absent means every book.
+   */
+  markets?: string[] | null;
 }
 
 /**
@@ -53,7 +58,7 @@ export interface Actor {
  */
 export type ClientScope =
   | typeof FIRM_WIDE
-  | { ownerId: string }
+  | { ownerId: string; AND?: Array<{ market: { in: string[] } }> }
   | { id: string };
 
 /**
@@ -100,8 +105,15 @@ export function clientScope(actor: Actor): ClientScope {
     return { id: actor.clientId ?? '__no_client__' };
   }
 
-  // PORTFOLIO_MANAGER and RESEARCH_ANALYST both see exactly their own book.
-  return { ownerId: actor.id };
+  // PORTFOLIO_MANAGER and RESEARCH_ANALYST both see exactly their own book,
+  // narrowed to the books (India, US) their login is allowed. A client assigned
+  // to them in another book stays out of every list until the login allows it.
+  // Ownership is still the boundary; this only narrows it further. Under AND,
+  // not `market`, because callers spread this and add their own `market`
+  // (`{ ...clientWhere(actor), market }`), which would otherwise replace it.
+  return actor.markets?.length
+    ? { ownerId: actor.id, AND: [{ market: { in: actor.markets } }] }
+    : { ownerId: actor.id };
 }
 
 /**
@@ -169,11 +181,13 @@ export function ownerForCreate(
  */
 export function canAccessClient(
   actor: Actor,
-  client: { id: string; ownerId?: string | null } | null | undefined,
+  client: { id: string; ownerId?: string | null; market?: string | null } | null | undefined,
 ): boolean {
   if (!client) return false;
   if (isFirmWide(actor)) return true;
   if (String(actor.role) === Role.VIEWER) return client.id === actor.clientId;
+  // Checked only when the caller selected the market: not every lookup does.
+  if (actor.markets?.length && client.market && !actor.markets.includes(client.market)) return false;
   return !!client.ownerId && client.ownerId === actor.id;
 }
 

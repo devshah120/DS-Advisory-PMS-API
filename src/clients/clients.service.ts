@@ -8,6 +8,7 @@ import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { MarketService } from '../market/market.service';
+import { BOOK_LABEL, allowedBooks } from '../common/market-access';
 import { HistoricalPriceService } from '../historical-price/historical-price.service';
 import { CreateClientDto } from './dto/create-client.dto';
 import { UpdateClientDto } from './dto/update-client.dto';
@@ -220,6 +221,8 @@ export class ClientsService {
 
     // A household holds accounts from one book only — see FamiliesService.
     await this.assertFamilyInMarket(dto.familyId, market);
+    // And the manager must be allowed that book (Portfolio Managers > Books).
+    await this.assertOwnerRunsBook(ownerId, market);
     const benchmark = await this.benchmarkFor(dto.benchmark, market);
 
     try {
@@ -274,6 +277,24 @@ export class ClientsService {
    *
    * Null is valid and means UNASSIGNED — Super-Admin-visible only.
    */
+  /**
+   * A login limited to some books (User.markets) cannot be given a mandate in
+   * another: it would vanish from their lists the moment it was assigned.
+   */
+  private async assertOwnerRunsBook(ownerId: string | null, market: Market) {
+    if (!ownerId) return;
+    const owner = await this.prisma.user.findUnique({ where: { id: ownerId }, select: { markets: true } });
+    const books = allowedBooks(owner?.markets);
+    if (!books.includes(market)) {
+      throw new BadRequestException({
+        message: 'Please correct the highlighted fields.',
+        errors: {
+          ownerId: `That manager runs only the ${books.map((b) => BOOK_LABEL[b]).join(' and ')} book`,
+        },
+      });
+    }
+  }
+
   private async assertOwnerIsManager(ownerId: string | null) {
     if (!ownerId) return;
 
@@ -492,6 +513,7 @@ export class ClientsService {
     if (dto.ownerId !== undefined && dto.ownerId !== current.ownerId) {
       assertFirmWide(actor, 'reassign a client to another manager');
       await this.assertOwnerIsManager(dto.ownerId ?? null);
+      await this.assertOwnerRunsBook(dto.ownerId ?? null, current.market as Market);
     }
 
     // Validated against the mandate's own book (which an edit cannot change),

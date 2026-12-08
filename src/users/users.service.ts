@@ -10,6 +10,7 @@ import { Role, SubscriptionStatus } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { SubscriptionService } from '../subscription/subscription.service';
+import { allowedBooks, storedBooks } from '../common/market-access';
 import {
   ApiRole as UserRole,
   ASSIGNABLE_ROLES,
@@ -98,6 +99,7 @@ export class UsersService {
     organization: string | null;
     role: Role;
     avatar: string | null;
+    markets?: string[] | null;
     createdAt: Date;
     updatedAt: Date;
   }) {
@@ -109,6 +111,8 @@ export class UsersService {
       organization: user.organization,
       role: ROLE_TO_API[user.role],
       avatar: user.avatar,
+      // Books this login may open; the header's book switcher offers only these.
+      markets: allowedBooks(user.markets),
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
     };
@@ -283,6 +287,7 @@ export class UsersService {
     active: boolean;
     avatar: string | null;
     clientId: string | null;
+    markets?: string[] | null;
     createdAt: Date;
     updatedAt: Date;
   }) {
@@ -300,6 +305,7 @@ export class UsersService {
       // these as read-only: they belong to a mandate, and editing them here
       // would desynchronise them from the Client record that owns them.
       isClientLogin: user.clientId !== null,
+      markets: allowedBooks(user.markets),
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
     };
@@ -422,6 +428,7 @@ export class UsersService {
         role,
         organization: dto.organization || null,
         active: dto.active ?? true,
+        markets: storedBooks(dto.markets),
         subscriptionStatus: trialEndsAt
           ? SubscriptionStatus.TRIALING
           : SubscriptionStatus.EXPIRED,
@@ -487,6 +494,9 @@ export class UsersService {
         }),
         ...(dto.role !== undefined && { role: ROLE_TO_DB[dto.role] }),
         ...(dto.active !== undefined && { active: dto.active }),
+        // Applies at the user's next token refresh (the books ride in the
+        // access token like the role), without signing them out.
+        ...(dto.markets !== undefined && { markets: storedBooks(dto.markets) }),
         ...(dto.password !== undefined && {
           password: await bcrypt.hash(dto.password, BCRYPT_ROUNDS),
         }),

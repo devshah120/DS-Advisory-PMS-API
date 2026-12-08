@@ -20,6 +20,11 @@ model User {
   /// there is no Organization model; this is a label, not a tenancy boundary.
   organization String?
 
+  /// The books this login may work in. Empty means every book, which is what
+  /// every login created before this field existed correctly is. Set from the
+  /// Portfolio Managers form; carried in the access token as `mkts`.
+  markets Market[] @default([])
+
   /// Settings > Preferences. Every field is optional at the DB level so existing
   /// rows read back as null; UsersService substitutes the documented defaults
   /// (system / USD / MMM D, YYYY / en-US / comfortable) so the API always

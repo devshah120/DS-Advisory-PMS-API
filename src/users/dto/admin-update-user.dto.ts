@@ -1,5 +1,9 @@
 import { Transform } from 'class-transformer';
 import {
+  ArrayMinSize,
+  ArrayUnique,
+  IsArray,
+  IsIn,
   IsBoolean,
   IsEmail,
   IsEnum,
@@ -69,4 +73,15 @@ export class AdminUpdateUserDto {
   @IsBoolean()
   @IsOptional()
   active?: boolean;
+
+  /**
+   * The books this login may work in: INDIA, US, or both. Omitted on create
+   * means both. Only Portfolio Managers and Research Analysts are restricted.
+   */
+  @IsArray()
+  @ArrayMinSize(1, { message: 'Choose at least one book' })
+  @ArrayUnique()
+  @IsIn(['INDIA', 'US'], { each: true, message: 'Choose India, US, or both' })
+  @IsOptional()
+  markets?: Array<'INDIA' | 'US'>;
 }
