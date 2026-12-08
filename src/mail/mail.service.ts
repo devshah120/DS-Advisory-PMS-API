@@ -117,4 +117,27 @@ export class MailService {
       throw err;
     }
   }
+
+  /** Tells the Super Admins a manager paid for their seat online. Best-effort: the seat is already open. */
+  async sendSeatPaid(
+    to: string[],
+    m: { name: string; email: string; amount: number; currency: string; cycle: 'MONTHLY' | 'YEARLY'; until: Date },
+  ): Promise<void> {
+    if (to.length === 0) return;
+    const escape = (v: string) =>
+      v.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+    const paid = `${m.currency} ${m.amount.toLocaleString('en-IN')} (${m.cycle === 'YEARLY' ? 'yearly' : 'monthly'})`;
+    const until = m.until.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' });
+    const subject = `Seat paid: ${m.name}`;
+    const text = `${m.name} (${m.email}) paid ${paid} through Razorpay. Their seat is active until ${until}.`;
+    const html = `
+      <div style="font-family:Segoe UI,Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#1a1a2e">
+        <h2 style="margin:0 0 8px;font-size:20px">Seat paid</h2>
+        <p style="margin:0 0 12px;color:#555;font-size:14px">
+          <strong>${escape(m.name)}</strong> (${escape(m.email)}) paid <strong>${escape(paid)}</strong> through Razorpay.
+        </p>
+        <p style="margin:0;color:#555;font-size:14px">Their seat is active until <strong>${escape(until)}</strong>.</p>
+      </div>`;
+    await this.getTransporter().sendMail({ from: this.from(), to, subject, text, html });
+  }
 }

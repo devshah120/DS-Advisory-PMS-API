@@ -1,16 +1,33 @@
 import { Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
-import { IsIn, IsOptional } from 'class-validator';
+import { IsIn, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
 import { Role, SubscriptionStatus } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { Roles, RolesGuard } from '../common/auth/roles.guard';
 import { SubscriptionService } from './subscription.service';
 import { UpdateSettingsDto } from './dto/update-settings.dto';
 import { AllowLapsedSeat } from './seat-lock.interceptor';
+import { SeatPaymentService } from './seat-payment.service';
 
 class RenewalRequestDto {
   @IsOptional()
   @IsIn(['MONTHLY', 'YEARLY'])
   cycle?: 'MONTHLY' | 'YEARLY';
+}
+
+class CheckoutDto {
+  @IsIn(['MONTHLY', 'YEARLY'])
+  cycle!: 'MONTHLY' | 'YEARLY';
+}
+
+class ConfirmCheckoutDto {
+  @IsString() @IsNotEmpty() @MaxLength(64)
+  orderId!: string;
+
+  @IsString() @IsNotEmpty() @MaxLength(64)
+  paymentId!: string;
+
+  @IsString() @IsNotEmpty() @MaxLength(128)
+  signature!: string;
 }
 
 /**
@@ -22,11 +39,30 @@ class RenewalRequestDto {
 @UseGuards(JwtAuthGuard)
 @AllowLapsedSeat()
 export class MySeatController {
-  constructor(private subscriptions: SubscriptionService) {}
+  constructor(
+    private subscriptions: SubscriptionService,
+    private payments: SeatPaymentService,
+  ) {}
 
+  /** Also picks up a payment whose browser closed before it reported back. */
   @Get()
-  mySeat(@Req() req: any) {
+  async mySeat(@Req() req: any) {
+    await this.payments.settlePending(req.user.id).catch((): void => undefined);
     return this.subscriptions.mySeat(req.user.id, req.user.role);
+  }
+
+  /** Opens a Razorpay order for the chosen plan. */
+  @Post('checkout')
+  @HttpCode(HttpStatus.OK)
+  startCheckout(@Req() req: any, @Body() dto: CheckoutDto) {
+    return this.payments.start(req.user.id, dto.cycle);
+  }
+
+  /** Checkout's reply. Returns the seat as it stands after the payment. */
+  @Post('checkout/confirm')
+  @HttpCode(HttpStatus.OK)
+  confirmCheckout(@Req() req: any, @Body() dto: ConfirmCheckoutDto) {
+    return this.payments.confirm(req.user.id, dto);
   }
 
   @Post('renewal-request')

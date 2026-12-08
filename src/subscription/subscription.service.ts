@@ -241,6 +241,18 @@ export class SubscriptionService {
       billingCycle: user?.billingCycle ?? null,
       renewalRequestedAt: user?.renewalRequestedAt ?? null,
       plan: { monthlyAmount: plan.monthlyAmount, yearlyAmount: plan.yearlyAmount, currency: plan.currency },
+      // Online payment needs both keys and a price. A seat the Super Admin
+      // cancelled is theirs to restore, so it cannot simply be paid back open.
+      checkout: {
+        enabled:
+          !!plan.razorpayKeyId &&
+          !!plan.razorpayKeySecret &&
+          plan.monthlyAmount + plan.yearlyAmount > 0 &&
+          SEAT_ROLES.has(role) &&
+          !!status &&
+          status !== SubscriptionStatus.CANCELLED,
+        testMode: plan.razorpayMode !== 'live',
+      },
     };
   }
 

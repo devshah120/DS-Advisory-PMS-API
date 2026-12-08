@@ -3,6 +3,7 @@ import { PrismaModule } from '../common/prisma/prisma.module';
 import { MailModule } from '../mail/mail.module';
 import { MySeatController, SubscriptionController } from './subscription.controller';
 import { SubscriptionService } from './subscription.service';
+import { SeatPaymentService } from './seat-payment.service';
 
 /**
  * Exports SubscriptionService because UsersService depends on it: creating a
@@ -11,7 +12,7 @@ import { SubscriptionService } from './subscription.service';
 @Module({
   imports: [PrismaModule, MailModule],
   controllers: [SubscriptionController, MySeatController],
-  providers: [SubscriptionService],
+  providers: [SubscriptionService, SeatPaymentService],
   exports: [SubscriptionService],
 })
 export class SubscriptionModule {}
