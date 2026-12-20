@@ -1,3 +1,4 @@
+import { QuoteUnavailableError } from '../market/market.service';
 import { ForbiddenException } from '@nestjs/common';
 import { Role } from '@prisma/client';
 import { SecurityMasterService } from './securityMasterService';
@@ -87,6 +88,16 @@ describe('SecurityMasterService.update', () => {
 });
 
 describe('HoldingsService read with the master', () => {
+  it('does not flag a row whose quote Yahoo refused on this read', async () => {
+    const rows = [{ id: 'a', ticker: 'COST', company: 'Costco Wholesale Corporation', sector: 'Consumer Defensive', industry: 'Discount Stores', quantity: 5, averageCost: 900, currentPrice: 950 }];
+    const market = { lookup: jest.fn(async () => { throw new QuoteUnavailableError('Yahoo did not answer for "COST" (429)'); }) };
+    const master = { resolveInBackground: jest.fn(), overlays: jest.fn(async () => new Map()) };
+    const svc = new HoldingsService({} as any, market as any, {} as any, master as any);
+    const [row] = await (svc as any).withLivePrices(rows);
+    expect(row).toMatchObject({ priceFetchFailed: false, currentPrice: 950 });
+    expect(master.resolveInBackground).not.toHaveBeenCalled();
+  });
+
   it('flags a failed quote, hands it to OpenFIGI, and overlays a manual override', async () => {
     const rows = [
       { id: 'a', ticker: '02315M107', company: '02315M107', sector: 'Unclassified', industry: 'Unclassified', quantity: 10, averageCost: 281, currentPrice: 281 },

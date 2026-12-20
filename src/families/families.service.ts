@@ -14,7 +14,7 @@ import {
   ownedWhere,
   ownerForCreate,
 } from '../common/ownership-scope';
-import { MarketService } from '../market/market.service';
+import { MarketService, QuoteUnavailableError } from '../market/market.service';
 import { PortfolioReconstructionService } from '../portfolio-reconstruction/portfolio-reconstruction.service';
 import {
   HoldingsAsOf,
@@ -375,7 +375,7 @@ export class FamiliesService {
 
     // One quote per distinct symbol, shared by every account holding it — a
     // name held in four family accounts costs one lookup, not four.
-    const livePrice = await this.livePrices([...new Set(lots.map((l) => l.ticker))]);
+    const { prices: livePrice, unpriced } = await this.livePrices([...new Set(lots.map((l) => l.ticker))]);
 
     // --- merge by symbol ---
     const merged = new Map<
@@ -455,7 +455,7 @@ export class FamiliesService {
         portfolioWeight: totalPortfolioValue > 0 ? (p.marketValue / totalPortfolioValue) * 100 : 0,
         realizedPnL: p.realizedPnL,
         accounts: p.accounts,
-        priceFetchFailed: !livePrice.has(p.ticker),
+        priceFetchFailed: unpriced.has(p.ticker),
         holders: p.holders.sort((a, b) => b.marketValue - a.marketValue),
       }))
       .sort((a, b) => b.marketValue - a.marketValue);
@@ -580,8 +580,12 @@ export class FamiliesService {
    * the caller falls back to the lot's stored price, so one unreachable ticker
    * never fails the whole household view.
    */
-  private async livePrices(tickers: string[]): Promise<Map<string, number>> {
+  private async livePrices(tickers: string[]): Promise<{ prices: Map<string, number>; unpriced: Set<string> }> {
     const prices = new Map<string, number>();
+    // Symbols the market definitely could not price (unknown, or no quote) —
+    // the Needs Review set. A refused request (QuoteUnavailableError) is not
+    // one: the lot's stored price stands and the row is not flagged.
+    const unpriced = new Set<string>();
     await Promise.all(
       tickers.map(async (ticker) => {
         try {
@@ -589,13 +593,15 @@ export class FamiliesService {
           // symbol's own suffix rather than the family's.
           const { currentPrice } = await this.market.lookup(ticker, marketForSymbol(ticker));
           if (typeof currentPrice === 'number') prices.set(ticker, currentPrice);
+          else unpriced.add(ticker);
         } catch (error) {
+          if (!(error instanceof QuoteUnavailableError)) unpriced.add(ticker);
           this.logger.warn(
             `Live price lookup failed for ${ticker}: ${(error as Error).message}`,
           );
         }
       }),
     );
-    return prices;
+    return { prices, unpriced };
   }
 }

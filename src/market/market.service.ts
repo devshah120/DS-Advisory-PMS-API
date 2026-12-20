@@ -17,6 +17,16 @@ import {
   normalizeSymbol,
 } from '../common/market-scope';
 
+/**
+ * Yahoo could not be asked: a 429, a 5xx, a timeout. Not the same as "Yahoo
+ * does not know this symbol" (NotFoundException), which is a fact about the
+ * security; this is a fact about the moment. Holdings reads keep the stored
+ * price on it and do NOT mark the row Needs Review — on a cloud host Yahoo
+ * refuses a share of every 156-symbol burst, and flagging those flagged every
+ * row (2026-12-21).
+ */
+export class QuoteUnavailableError extends ServiceUnavailableException {}
+
 export interface LookupResult extends SymbolProfile {
   theme: string;
   /**
@@ -157,6 +167,12 @@ export class MarketService {
   private readonly cache = new Map<string, { value: LookupResult; expiresAt: number }>();
   private static readonly CACHE_TTL_MS = 2 * 60 * 1000;
 
+  // The last answer that carried a price, kept past the cache's lifetime. When
+  // Yahoo refuses a refresh, a quote from earlier today is a better answer than
+  // the stored ledger price or an error — so it is served, up to this age.
+  private readonly lastPriced = new Map<string, { value: LookupResult; at: number }>();
+  private static readonly STALE_QUOTE_MAX_MS = 24 * 60 * 60 * 1000;
+
   // Daily closes only change once a day (at market close), so a cache keyed by
   // ticker+fromDate can live a lot longer than the quote/classification cache.
   private readonly historyCache = new Map<string, { value: DailyClose[]; expiresAt: number }>();
@@ -201,6 +217,7 @@ export class MarketService {
    */
   invalidate(symbol: string): void {
     this.cache.delete(symbol.trim().toUpperCase());
+    this.lastPriced.delete(symbol.trim().toUpperCase());
     this.marketCapCache.delete(symbol.trim().toUpperCase());
     this.overrides?.invalidate();
   }
@@ -237,14 +254,29 @@ export class MarketService {
       return fund;
     }
 
-    let result = (await this.fromYahoo(ticker)) ?? this.fromFallback(ticker);
+    let result: LookupResult | null;
+    try {
+      result = (await this.fromYahoo(ticker)) ?? this.fromFallback(ticker);
 
-    // A bare Indian ticker that Yahoo rejects on the NSE may still be a BSE-only
-    // listing. Retrying '.BO' here (rather than making the user discover the
-    // suffix) is what makes a smallcap resolve on first entry.
-    if (!result && market === 'INDIA' && !input.includes('.')) {
-      const bse = `${input}.BO`;
-      result = (await this.fromYahoo(bse)) ?? this.fromFallback(bse);
+      // A bare Indian ticker that Yahoo rejects on the NSE may still be a BSE-only
+      // listing. Retrying '.BO' here (rather than making the user discover the
+      // suffix) is what makes a smallcap resolve on first entry.
+      if (!result && market === 'INDIA' && !input.includes('.')) {
+        const bse = `${input}.BO`;
+        result = (await this.fromYahoo(bse)) ?? this.fromFallback(bse);
+      }
+    } catch (error) {
+      if (!(error instanceof QuoteUnavailableError)) throw error;
+      // Yahoo refused; nothing was learned about the symbol. Serve the last
+      // priced answer if it is recent, else the offline table, else say so —
+      // and cache none of it, so the next read asks Yahoo again.
+      const stale = this.lastPriced.get(ticker);
+      if (stale && Date.now() - stale.at < MarketService.STALE_QUOTE_MAX_MS) return stale.value;
+      // The offline table mostly carries no price; a priceless answer here
+      // would read as "cannot be priced", which is what this branch avoids.
+      const offline = this.fromFallback(ticker);
+      if (typeof offline?.currentPrice === 'number') return offline;
+      throw error;
     }
 
     if (!result) {
@@ -255,6 +287,7 @@ export class MarketService {
       value: result,
       expiresAt: Date.now() + MarketService.CACHE_TTL_MS,
     });
+    if (typeof result.currentPrice === 'number') this.lastPriced.set(ticker, { value: result, at: Date.now() });
     return result;
   }
 
@@ -734,14 +767,23 @@ export class MarketService {
   private async fromYahoo(ticker: string): Promise<LookupResult | null> {
     // `search` carries name/sector/industry/exchange without any auth, and
     // `chart` carries live price. Both are cheap, so run them together.
-    const [search, chart] = await Promise.all([
+    const [search, chartReply] = await Promise.all([
       this.fetchJson(
         `${YAHOO}/v1/finance/search?q=${encodeURIComponent(ticker)}&quotesCount=6&newsCount=0`
       ),
-      this.fetchJson(
+      this.fetchJsonStatus(
         `${YAHOO}/v8/finance/chart/${encodeURIComponent(ticker)}?range=1d&interval=1d`
       ),
     ]);
+
+    // The chart is the price. Yahoo answers it 200 for a symbol it knows and
+    // 404 for one it doesn't; anything else (429, 5xx, timeout) means it was
+    // not asked, and a priceless result built from the search alone would be
+    // cached and read as "this security cannot be priced".
+    if (chartReply.status !== 200 && chartReply.status !== 404) {
+      throw new QuoteUnavailableError(`Yahoo did not answer for "${ticker}" (${chartReply.status || 'no response'})`);
+    }
+    const chart = chartReply.data;
 
     const meta = chart?.chart?.result?.[0]?.meta;
     const quote = this.pickQuote(search?.quotes, ticker);
@@ -907,16 +949,29 @@ export class MarketService {
 
   /** Returns parsed JSON, or null on any network/parse/status failure. */
   private async fetchJson(url: string, extraHeaders: Record<string, string> = {}): Promise<any | null> {
+    const { status, data } = await this.fetchJsonStatus(url, extraHeaders);
+    return status >= 200 && status < 300 ? data : null;
+  }
+
+  /**
+   * The body and the HTTP status, so a caller can tell "the provider said no
+   * such symbol" (404) from "the provider was not reached" (429, 5xx, or
+   * status 0 for a timeout / network error).
+   */
+  private async fetchJsonStatus(
+    url: string,
+    extraHeaders: Record<string, string> = {},
+  ): Promise<{ status: number; data: any | null }> {
     try {
       const response = await fetch(url, {
         headers: { 'User-Agent': UA, Accept: 'application/json', ...extraHeaders },
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
-      if (!response.ok) return null;
-      return await response.json();
+      if (!response.ok) return { status: response.status, data: null };
+      return { status: response.status, data: await response.json() };
     } catch (error) {
       this.logger.warn(`Market data request failed (${url}): ${(error as Error).message}`);
-      return null;
+      return { status: 0, data: null };
     }
   }
 }

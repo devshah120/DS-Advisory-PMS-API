@@ -24,7 +24,7 @@ export interface SecurityFlags {
 }
 import * as XLSX from 'xlsx';
 import { PrismaService } from '../common/prisma/prisma.service';
-import { MarketService } from '../market/market.service';
+import { MarketService, QuoteUnavailableError } from '../market/market.service';
 import { MISCELLANEOUS, isUnclassified } from '../common/sectors';
 import { PortfolioReconstructionService } from '../portfolio-reconstruction/portfolio-reconstruction.service';
 import { HoldingsAsOf, buildHoldingsAsOf } from '../portfolio-reconstruction/holdings-as-of';
@@ -275,7 +275,10 @@ export class HoldingsService {
           if (typeof currentPrice === 'number' && Number.isFinite(currentPrice)) quotes.set(ticker, currentPrice);
           else failed.add(ticker);
         } catch (error) {
-          failed.add(ticker);
+          // Only a definite "no such symbol" marks the row. Yahoo refusing this
+          // read (QuoteUnavailableError) says nothing about the security: the
+          // stored price stands and the row is not flagged Needs Review.
+          if (!(error instanceof QuoteUnavailableError)) failed.add(ticker);
           this.logger.warn(`Live price lookup failed for ${ticker}: ${(error as Error).message}`);
         }
       }),

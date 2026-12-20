@@ -1,7 +1,8 @@
 import { identifierKind, isCusip, isIsin, isMissingName, fixedPriceOf, fundInstrumentType } from '../common/security-master';
 import { normalizeCustomSector, normalizeSector } from '../common/sectors';
 import { interpretRecord, jobFor, pickRecord, titleCaseName, FigiRecord } from './openFigiService';
-import { MarketService } from '../market/market.service';
+import { NotFoundException } from '@nestjs/common';
+import { MarketService, QuoteUnavailableError } from '../market/market.service';
 import { MasterOverrideStore } from '../market/master-override.store';
 
 describe('identifiers', () => {
@@ -159,5 +160,42 @@ describe('MarketService.lookup with a fixed price', () => {
     });
     const caps = await svc.marketCaps(['247918105']);
     expect(caps['247918105'].instrumentType).toBe('Delisted');
+  });
+});
+
+describe('MarketService.lookup when Yahoo refuses', () => {
+  const emptyStore = (): MasterOverrideStore =>
+    new MasterOverrideStore({ instrumentProfile: { findMany: jest.fn().mockResolvedValue([]) } } as any);
+  const search = { quotes: [{ symbol: 'NVDA', longname: 'NVIDIA Corporation', sectorDisp: 'Technology', exchDisp: 'NASDAQ' }] };
+  const chart = (price: number) => ({ chart: { result: [{ meta: { regularMarketPrice: price, currency: 'USD' } }] } });
+
+  function withReplies(svc: MarketService, chartReply: () => { status: number; data: any }) {
+    jest.spyOn(svc as any, 'fetchJson').mockResolvedValue(search);
+    jest.spyOn(svc as any, 'fetchCountry').mockResolvedValue('United States');
+    return jest.spyOn(svc as any, 'fetchJsonStatus').mockImplementation(async () => chartReply());
+  }
+
+  it('raises QuoteUnavailableError on a 429 instead of a priceless, cached result', async () => {
+    const svc = new MarketService(undefined, emptyStore());
+    withReplies(svc, () => ({ status: 429, data: null }));
+    await expect(svc.lookup('NVDA', 'US')).rejects.toBeInstanceOf(QuoteUnavailableError);
+    expect((svc as any).cache.has('NVDA')).toBe(false);
+  });
+
+  it('serves the last priced quote when a later refresh is refused', async () => {
+    const svc = new MarketService(undefined, emptyStore());
+    let reply = { status: 200, data: chart(180) };
+    withReplies(svc, () => reply);
+    expect((await svc.lookup('NVDA', 'US')).currentPrice).toBe(180);
+    (svc as any).cache.clear(); // the 2-minute quote cache has lapsed
+    reply = { status: 429, data: null };
+    expect((await svc.lookup('NVDA', 'US')).currentPrice).toBe(180);
+  });
+
+  it('still reports a symbol Yahoo does not know (404) as not found', async () => {
+    const svc = new MarketService(undefined, emptyStore());
+    withReplies(svc, () => ({ status: 404, data: null }));
+    jest.spyOn(svc as any, 'fetchJson').mockResolvedValue({ quotes: [] });
+    await expect(svc.lookup('02315M107', 'US')).rejects.toBeInstanceOf(NotFoundException);
   });
 });
