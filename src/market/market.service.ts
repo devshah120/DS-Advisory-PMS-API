@@ -88,6 +88,12 @@ export interface MarketCapQuote {
    * any band the cap figure would imply. See common/security-master.ts.
    */
   instrumentType?: string | null;
+  /**
+   * The security master's asset class (EQUITY | FIXED_INCOME | COMMODITIES |
+   * CASH), when one is recorded. The exports group holdings and weigh each
+   * sleeve by it.
+   */
+  assetCategory?: string | null;
 }
 
 /** One row of Yahoo's v7 batch quote, reduced to what the size bands need. */
@@ -562,9 +568,13 @@ export class MarketService {
     // rides on the quote, so every holdings export — live, family, report or
     // as-of — prints it without each caller fetching the master itself.
     const types = (await this.overrides?.instrumentTypes()) ?? new Map<string, string>();
+    const categories = (await this.overrides?.assetCategories()) ?? new Map<string, string>();
     for (const [symbol, quote] of Object.entries(quotes)) {
-      const type = types.get(symbol);
-      quotes[symbol] = { ...quote, instrumentType: type ?? null };
+      quotes[symbol] = {
+        ...quote,
+        instrumentType: types.get(symbol) ?? null,
+        assetCategory: categories.get(symbol) ?? null,
+      };
     }
     return quotes;
   }

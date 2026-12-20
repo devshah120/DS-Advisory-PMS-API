@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
-import { INSTRUMENT_TYPES, PricingMode, fixedPriceOf } from '../common/security-master';
+import { ASSET_CATEGORIES, INSTRUMENT_TYPES, PricingMode, fixedPriceOf } from '../common/security-master';
 
 /** A security whose price a person fixed in the Edit Security dialog. */
 export interface PriceOverride {
@@ -18,6 +18,7 @@ export interface PriceOverride {
 interface Snapshot {
   prices: Map<string, PriceOverride>;
   instrumentTypes: Map<string, string>;
+  assetCategories: Map<string, string>;
   expiresAt: number;
 }
 
@@ -28,8 +29,9 @@ interface Snapshot {
  *     quote — so every reader that values a holding (holdings, families,
  *     dashboard, snapshots, the clients list) values it at the person's price
  *     without each having to know overrides exist.
- *   - Cap/Type lines ('Bond ETF', 'Individual Bond / CD', 'Delisted'…), which
- *     `marketCaps` attaches so every holdings export prints them.
+ *   - Cap/Type lines ('Bond ETF', 'Individual Bond / CD', 'Delisted'…) and
+ *     asset classes (EQUITY | FIXED_INCOME | COMMODITIES | CASH), which
+ *     `marketCaps` attaches so every holdings export prints and groups by them.
  *
  * Both sets are a handful of rows, so one query per TTL serves every lookup;
  * the edit endpoint calls `invalidate()` so a save shows on the next read.
@@ -52,6 +54,10 @@ export class MasterOverrideStore {
     return (await this.snapshot()).instrumentTypes;
   }
 
+  async assetCategories(): Promise<Map<string, string>> {
+    return (await this.snapshot()).assetCategories;
+  }
+
   invalidate(): void {
     this.cache = null;
   }
@@ -72,6 +78,7 @@ export class MasterOverrideStore {
           OR: [
             { pricingMode: { in: ['MANUAL_PRICE', 'PAR_FIXED'] } },
             { instrumentType: { in: [...INSTRUMENT_TYPES] } },
+            { assetCategory: { in: [...ASSET_CATEGORIES] } },
           ],
         },
         select: {
@@ -79,6 +86,7 @@ export class MasterOverrideStore {
           pricingMode: true,
           manualPrice: true,
           instrumentType: true,
+          assetCategory: true,
           company: true,
           sector: true,
           industry: true,
@@ -89,9 +97,11 @@ export class MasterOverrideStore {
       });
       const prices = new Map<string, PriceOverride>();
       const instrumentTypes = new Map<string, string>();
+      const assetCategories = new Map<string, string>();
       for (const r of rows) {
         const key = r.symbol.toUpperCase();
         if (r.instrumentType) instrumentTypes.set(key, r.instrumentType);
+        if (r.assetCategory) assetCategories.set(key, r.assetCategory);
         const price = fixedPriceOf(r);
         if (price == null) continue;
         prices.set(key, {
@@ -106,13 +116,13 @@ export class MasterOverrideStore {
           currency: r.currency,
         });
       }
-      this.cache = { prices, instrumentTypes, expiresAt: Date.now() + MasterOverrideStore.TTL_MS };
+      this.cache = { prices, instrumentTypes, assetCategories, expiresAt: Date.now() + MasterOverrideStore.TTL_MS };
       return this.cache;
     } catch (error) {
       // An unreadable master must not take every quote down with it: the
       // market price is the right fallback. Not cached, so the next read retries.
       this.logger.warn(`Security-master overrides unavailable: ${(error as Error).message}`);
-      return { prices: new Map(), instrumentTypes: new Map(), expiresAt: 0 };
+      return { prices: new Map(), instrumentTypes: new Map(), assetCategories: new Map(), expiresAt: 0 };
     }
   }
 }
