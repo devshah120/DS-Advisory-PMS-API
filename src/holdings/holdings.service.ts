@@ -3,8 +3,25 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { assertLedgerWritesAllowed } from '../corporate-actions/demerger-lock';
+import { SecurityMasterService } from '../services/securityMasterService';
+import { PricingMode } from '../common/security-master';
+
+/**
+ * What the holdings read adds to each row from the price lookup and the
+ * security master: the Needs Review badge, the pre-export check and the
+ * exports' Cap/Type column all read these.
+ */
+export interface SecurityFlags {
+  /** No provider priced it on this read; the row carries its last stored price. */
+  priceFetchFailed: boolean;
+  pricingMode: PricingMode;
+  instrumentType: string | null;
+  assetCategory: string | null;
+  isManualOverride: boolean;
+}
 import * as XLSX from 'xlsx';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { MarketService } from '../market/market.service';
@@ -215,6 +232,8 @@ export class HoldingsService {
     private prisma: PrismaService,
     private market: MarketService,
     private reconstruction: PortfolioReconstructionService,
+    // Optional so the specs that build this service by hand still can.
+    @Optional() private securityMaster?: SecurityMasterService,
   ) {}
 
   /**
@@ -238,30 +257,56 @@ export class HoldingsService {
    * failed quote just falls back to the last stored price rather than failing
    * the whole list.
    */
-  private async withLivePrices<T extends { ticker: string; quantity: number; averageCost: number; currentPrice: number }>(
+  private async withLivePrices<T extends { ticker: string; quantity: number; averageCost: number; currentPrice: number; company: string; sector: string; industry: string }>(
     holdings: T[],
-  ): Promise<T[]> {
+  ): Promise<Array<T & SecurityFlags>> {
     const tickers = [...new Set(holdings.map((h) => h.ticker))];
     const quotes = new Map<string, number>();
+    const failed = new Set<string>();
 
     await Promise.all(
       tickers.map(async (ticker) => {
         try {
           // Stored tickers are fully qualified, so the book is read off the
-          // symbol's own suffix — no caller-supplied hint is needed here.
+          // symbol's own suffix — no caller-supplied hint is needed here. A
+          // MANUAL_PRICE / PAR_FIXED security is answered by the master here
+          // (MarketService.lookup), so a price of 0 reaches the row like any quote.
           const { currentPrice } = await this.market.lookup(ticker, marketForSymbol(ticker));
-          if (typeof currentPrice === 'number') quotes.set(ticker, currentPrice);
+          if (typeof currentPrice === 'number' && Number.isFinite(currentPrice)) quotes.set(ticker, currentPrice);
+          else failed.add(ticker);
         } catch (error) {
+          failed.add(ticker);
           this.logger.warn(`Live price lookup failed for ${ticker}: ${(error as Error).message}`);
         }
       }),
     );
 
+    // A symbol no provider could price is handed to OpenFIGI in the
+    // background (a CUSIP Yahoo has never heard of); the read does not wait.
+    for (const ticker of failed) this.securityMaster?.resolveInBackground(ticker);
+
+    const masters = (await this.securityMaster?.overlays(tickers).catch((): null => null)) ?? new Map();
+
     return holdings.map((h) => {
+      const m = masters.get(h.ticker);
+      const flags: SecurityFlags = {
+        // The stored price is still shown, but the row says it is not live, so
+        // the Needs Review badge and the pre-export check can flag it.
+        priceFetchFailed: failed.has(h.ticker),
+        pricingMode: m?.pricingMode ?? 'LIVE_MARKET',
+        instrumentType: m?.instrumentType ?? null,
+        assetCategory: m?.assetCategory ?? null,
+        isManualOverride: !!m?.isManualOverride,
+      };
+      // A person's name and sector outrank the row's cached copy — including
+      // on another manager's rows, which the save did not mirror onto.
+      const named = m?.isManualOverride ? { company: m.company, sector: m.sector, industry: m.industry } : {};
       const livePrice = quotes.get(h.ticker);
-      if (livePrice == null) return h;
+      if (livePrice == null) return { ...h, ...named, ...flags };
       return {
         ...h,
+        ...named,
+        ...flags,
         currentPrice: livePrice,
         ...derive(h.quantity, h.averageCost, livePrice),
       };

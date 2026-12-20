@@ -79,6 +79,11 @@ export interface FamilyPosition {
   realizedPnL: number;
   /** How many of the family's accounts hold it — 3 of 5 is a real signal. */
   accounts: number;
+  /**
+   * No live quote this read: valued at the last stored price. Flagged so the
+   * pre-export check can say so before a statement goes out.
+   */
+  priceFetchFailed?: boolean;
   /** Per-account breakdown, so a merged row can be opened up. */
   holders: Array<{
     clientId: string;
@@ -450,6 +455,7 @@ export class FamiliesService {
         portfolioWeight: totalPortfolioValue > 0 ? (p.marketValue / totalPortfolioValue) * 100 : 0,
         realizedPnL: p.realizedPnL,
         accounts: p.accounts,
+        priceFetchFailed: !livePrice.has(p.ticker),
         holders: p.holders.sort((a, b) => b.marketValue - a.marketValue),
       }))
       .sort((a, b) => b.marketValue - a.marketValue);

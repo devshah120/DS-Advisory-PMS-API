@@ -5,12 +5,13 @@ import { Actor, clientWhere } from '../common/ownership-scope';
 import { Market, marketForSymbol } from '../common/market-scope';
 import { isMutualFundSymbol } from '../common/asset-class';
 import { MISCELLANEOUS, Sector, isUnclassified, normalizeSector } from '../common/sectors';
+import { assetCategoryForSector, fundInstrumentType } from '../common/security-master';
 
 /**
  * The 3-tier security classification engine.
  *
  *   Tier 1  Funds, decided by rule before any equity API is asked: a gold ETF
- *           is Precious Metals, a liquid ETF Fixed Income & Cash, a Nifty or
+ *           is Precious Metals, a bond or liquid ETF Fixed Income / Debt, a Nifty or
  *           S&P tracker Broad Market ETFs, a bank or IT ETF its sector.
  *   Tier 2  Companies, from Yahoo's assetProfile, then for an Indian listing
  *           NSE's industry tree mapped onto the same eleven sectors.
@@ -58,7 +59,7 @@ const FUND_QUOTE_TYPES = new Set(['ETF', 'MUTUALFUND']);
  * say neither ("iShares Gold Trust"). Issuer names that are also listed
  * companies (Invesco, Vanguard) are deliberately absent.
  */
-const FUND_NAME = /\b(ETF|ETFS|ETC|BEES|FUND|FOF|ISHARES|SPDR|PROSHARES|WISDOMTREE|SPROTT)\b/;
+const FUND_NAME = /\b(ETF|ETFS|ETN|ETNS|ETC|BEES|FUND|FOF|ISHARES|SPDR|PROSHARES|WISDOMTREE|SPROTT)\b/;
 
 /** Fund tickers whose names carry none of the tells above. */
 const KNOWN_FUNDS = new Set([
@@ -69,7 +70,7 @@ const KNOWN_FUNDS = new Set([
   'XLB', 'XLC', 'XLE', 'XLF', 'XLI', 'XLK', 'XLP', 'XLRE', 'XLU', 'XLV', 'XLY',
   'VGT', 'SMH', 'SOXX', 'IBB', 'XBI', 'KBE', 'KRE', 'ITA', 'VNQ', 'OIH', 'TAN',
   // US commodities and bonds
-  'GLD', 'GLDM', 'IAU', 'IAUM', 'SGOL', 'AAAU', 'BAR', 'OUNZ', 'SLV', 'SIVR', 'PPLT', 'PALL',
+  'GLD', 'GLDM', 'IAU', 'IAUM', 'SGOL', 'AAAU', 'BAR', 'OUNZ', 'SLV', 'SIVR', 'PPLT', 'PALL', 'GLLD',
   'GDX', 'GDXJ', 'SIL', 'USO', 'UNG', 'CPER', 'DBC', 'URA', 'URNM', 'COPX',
   'SGOV', 'BIL', 'SHV', 'SHY', 'IEF', 'TLT', 'GOVT', 'AGG', 'BND', 'LQD', 'HYG', 'JNK',
   'TIP', 'MUB', 'VGSH', 'VGIT', 'VGLT',
@@ -114,7 +115,7 @@ interface FundRule {
 
 /** What a precious-metal fund holds: the metal itself. */
 const PRECIOUS = /\b(GOLD|SILVER|PLATINUM|PALLADIUM|BULLION|PRECIOUS METALS?)\b/;
-const PRECIOUS_SYMBOLS = ['GLD', 'GLDM', 'IAU', 'IAUM', 'SGOL', 'AAAU', 'BAR', 'OUNZ', 'SLV', 'SIVR', 'PPLT', 'PALL'];
+const PRECIOUS_SYMBOLS = ['GLD', 'GLDM', 'IAU', 'IAUM', 'SGOL', 'AAAU', 'BAR', 'OUNZ', 'SLV', 'SIVR', 'PPLT', 'PALL', 'GLLD'];
 /**
  * …as opposed to the companies that dig it up. "Gold Miners ETF" owns
  * equities, so it is Basic Materials, not Precious Metals — the same line the
@@ -241,10 +242,10 @@ export function classifyFund(e: FundEvidence): { sector: Sector; industry: strin
   }
 
   if (FIXED_INCOME_LIQUID_SYMBOLS.includes(base) || FIXED_INCOME_LIQUID.test(text) || /LIQUID/.test(base)) {
-    return { sector: 'Fixed Income & Cash', industry: 'Liquid & Money Market ETFs' };
+    return { sector: 'Fixed Income / Debt', industry: 'Liquid & Money Market ETFs' };
   }
   if (FIXED_INCOME_SYMBOLS.includes(base) || FIXED_INCOME.test(text) || /GILT|BHARATBOND|EBBETF|SDL/.test(base)) {
-    return { sector: 'Fixed Income & Cash', industry: 'Bond ETFs' };
+    return { sector: 'Fixed Income / Debt', industry: 'Bond ETFs' };
   }
 
   // The broad trackers named in KNOWN lists win before the thematic patterns:
@@ -315,6 +316,8 @@ interface ProfileLike {
   source?: string | null;
   reviewedAt?: Date | null;
   classificationSource?: string | null;
+  /** Set by the Edit Security dialog: the whole record is a person's, sector included. */
+  isManualOverride?: boolean | null;
 }
 
 /**
@@ -336,9 +339,12 @@ export function isUnmapped(sector: string | null | undefined): boolean {
 
 /**
  * True when auto-classification must not touch the profile: a human chose a
- * real sector. A manual Miscellaneous is NOT locked (the non-sticky rule).
+ * real sector. A manual Miscellaneous is NOT locked (the non-sticky rule) —
+ * unless it was saved through the Edit Security dialog, whose override locks
+ * the whole record, whatever sector it holds.
  */
 export function isLockedManual(p: ProfileLike): boolean {
+  if (p.isManualOverride) return true;
   return classificationSourceOf(p) === 'MANUAL' && !isUnmapped(p.sector);
 }
 
@@ -574,8 +580,12 @@ export class SectorClassifierService {
 
     // Re-read under the write: a human may have classified it since the
     // candidate list was built, and their choice wins.
-    // (A locked manual row is always mapped, so this covers it too.)
-    if (existing && !isUnmapped(existing.sector)) return 0;
+    if (existing && (!isUnmapped(existing.sector) || existing.isManualOverride)) return 0;
+
+    // A bond or gold fund also gets its Cap/Type line ('Bond ETF', 'Commodity
+    // ETF') and asset class, unless something has already set them.
+    const instrumentType = r.source === 'AUTO_ETF' ? fundInstrumentType(r.sector) : null;
+    const assetCategory = r.source === 'AUTO_ETF' ? assetCategoryForSector(r.sector) : null;
 
     const fields = {
       sector: r.sector,
@@ -585,6 +595,8 @@ export class SectorClassifierService {
       // Not a human decision, so not "reviewed": a later manual edit replaces it.
       source: 'auto',
       reviewedAt: null as Date | null,
+      ...(instrumentType && !existing?.instrumentType ? { instrumentType } : {}),
+      ...(assetCategory && !existing?.assetCategory ? { assetCategory } : {}),
     };
 
     if (existing) {

@@ -6,6 +6,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { AmfiService } from './amfi/amfi.service';
+import { MasterOverrideStore, PriceOverride } from './master-override.store';
 import { isMutualFundSymbol } from '../common/asset-class';
 import { FALLBACK_SYMBOLS, SymbolProfile, deriveTheme } from './symbol-fallback';
 import {
@@ -18,8 +19,11 @@ import {
 
 export interface LookupResult extends SymbolProfile {
   theme: string;
-  /** Where the classification came from, so the UI can flag guessed data. */
-  source: 'yahoo' | 'fallback' | 'amfi';
+  /**
+   * Where the classification came from, so the UI can flag guessed data.
+   * 'manual': the price is one a person fixed in the security master.
+   */
+  source: 'yahoo' | 'fallback' | 'amfi' | 'manual';
   /** Which book this symbol trades in, derived from its suffix. */
   market: Market;
   /** The ticker without its exchange suffix — 'RELIANCE.NS' reads as 'RELIANCE'. */
@@ -68,6 +72,12 @@ export interface MarketCapQuote {
   currency: string | null;
   /** Yahoo's quoteType for the symbol as held ('EQUITY', 'ETF', 'MUTUALFUND'…). */
   quoteType: string | null;
+  /**
+   * The security master's Cap/Type line, when one is set ('Bond ETF',
+   * 'Individual Bond / CD', 'Delisted', or a pinned 'Large Cap'…). Wins over
+   * any band the cap figure would imply. See common/security-master.ts.
+   */
+  instrumentType?: string | null;
 }
 
 /** One row of Yahoo's v7 batch quote, reduced to what the size bands need. */
@@ -174,8 +184,25 @@ export class MarketService {
    */
   private readonly amfi: AmfiService;
 
-  constructor(@Optional() amfi?: AmfiService) {
+  /**
+   * Manual prices and Cap/Type lines from the security master. Optional for
+   * the same reason as `amfi`; without it every symbol is priced live.
+   */
+  private readonly overrides: MasterOverrideStore | null;
+
+  constructor(@Optional() amfi?: AmfiService, @Optional() overrides?: MasterOverrideStore) {
     this.amfi = amfi ?? new AmfiService();
+    this.overrides = overrides ?? null;
+  }
+
+  /**
+   * Drops a symbol's cached quote and the master's overrides, so the next
+   * lookup reflects an edit made in the Edit Security dialog straight away.
+   */
+  invalidate(symbol: string): void {
+    this.cache.delete(symbol.trim().toUpperCase());
+    this.marketCapCache.delete(symbol.trim().toUpperCase());
+    this.overrides?.invalidate();
   }
 
   /**
@@ -192,6 +219,13 @@ export class MarketService {
     if (!input) throw new NotFoundException('Ticker is required');
 
     const ticker = market ? normalizeSymbol(input, market) : input;
+
+    // A price a person fixed (MANUAL_PRICE, including 0 for a written-off
+    // line, or PAR_FIXED) is the answer, ahead of any provider. Checked before
+    // the quote cache so a save takes effect without waiting it out, and
+    // before Yahoo, which has nothing to say about a delisted CUSIP anyway.
+    const fixed = await this.overrides?.price(ticker);
+    if (fixed) return this.fromOverride(ticker, fixed);
 
     const cached = this.cache.get(ticker);
     if (cached && cached.expiresAt > Date.now()) return cached.value;
@@ -222,6 +256,25 @@ export class MarketService {
       expiresAt: Date.now() + MarketService.CACHE_TTL_MS,
     });
     return result;
+  }
+
+  /** A lookup answered from the security master's fixed price rather than a quote. */
+  private fromOverride(ticker: string, o: PriceOverride): LookupResult {
+    const market = marketForSymbol(ticker);
+    return {
+      ticker,
+      company: o.company,
+      sector: o.sector,
+      industry: o.industry,
+      country: o.country,
+      exchange: o.exchange,
+      currentPrice: o.price,
+      currency: o.currency || currencyForMarket(market),
+      theme: deriveTheme(o.sector, o.industry),
+      source: 'manual',
+      market,
+      displayTicker: displaySymbol(ticker),
+    };
   }
 
   /**
@@ -471,6 +524,19 @@ export class MarketService {
    * not be reached at all, so an outage never reads as a book of ETFs.
    */
   async marketCaps(rawSymbols: string[]): Promise<Record<string, MarketCapQuote>> {
+    const quotes = await this.providerMarketCaps(rawSymbols);
+    // The master's Cap/Type ('Bond ETF', 'Individual Bond / CD', 'Delisted'…)
+    // rides on the quote, so every holdings export — live, family, report or
+    // as-of — prints it without each caller fetching the master itself.
+    const types = (await this.overrides?.instrumentTypes()) ?? new Map<string, string>();
+    for (const [symbol, quote] of Object.entries(quotes)) {
+      const type = types.get(symbol);
+      quotes[symbol] = { ...quote, instrumentType: type ?? null };
+    }
+    return quotes;
+  }
+
+  private async providerMarketCaps(rawSymbols: string[]): Promise<Record<string, MarketCapQuote>> {
     const symbols = [
       ...new Set(rawSymbols.map((s) => s.trim().toUpperCase()).filter(Boolean)),
     ].slice(0, MAX_MARKET_CAP_SYMBOLS);

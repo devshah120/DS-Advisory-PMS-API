@@ -8,13 +8,15 @@ import { PrismaModule } from '../common/prisma/prisma.module';
 import { MarketModule } from '../market/market.module';
 import { PortfolioReconstructionModule } from '../portfolio-reconstruction/portfolio-reconstruction.module';
 import { SectorClassifierModule } from '../services/sector-classifier.module';
+import { SecurityMasterModule } from '../services/security-master.module';
 
 @Module({
   // PortfolioReconstructionModule supplies the replay the as-of-date statement
   // is built from, so it cannot drift from the one Performance values with.
   // SectorClassifierModule backs the Sector Allocation "Re-classify Unmapped"
-  // button and registers the weekly retry.
-  imports: [PrismaModule, MarketModule, PortfolioReconstructionModule, SectorClassifierModule],
+  // button and registers the weekly retry. SecurityMasterModule is the Edit
+  // Security dialog and the OpenFIGI resolver a failed quote is handed to.
+  imports: [PrismaModule, MarketModule, PortfolioReconstructionModule, SectorClassifierModule, SecurityMasterModule],
   controllers: [HoldingsController],
   providers: [HoldingsService, ClassificationService, ContractNoteService, IsinResolverService],
   // IsinResolverService is shared with the tax reports (ISIN, name and ETF

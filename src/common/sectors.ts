@@ -33,10 +33,23 @@ export const SECTORS = [
   // classifier (services/sectorClassifierService.ts) assigns these; a human can
   // also pick them.
   'Precious Metals',
-  'Fixed Income & Cash',
+  // Bond, treasury and liquid ETFs. Was 'Fixed Income & Cash' until the
+  // security-master spec (2026-12-20); the old spelling still reads as this
+  // through LEGACY_SECTORS, so a row the backfill has not reached groups right.
+  'Fixed Income / Debt',
   'Broad Market ETFs',
+  // Securities with no listed ticker, set by hand in the Edit Security dialog
+  // or by the OpenFIGI resolver (services/openFigiService.ts).
+  'Bank CD / Bond',
+  '401(k) Index Trust',
+  'Delisted / Written Off',
   'Miscellaneous',
 ] as const;
+
+/** Retired spellings, read as their replacement so old rows land in the right wedge. */
+const LEGACY_SECTORS: Record<string, Sector> = {
+  'fixed income & cash': 'Fixed Income / Debt',
+};
 
 /** The deliberate escape hatch, spelled once. */
 export const MISCELLANEOUS: Sector = 'Miscellaneous';
@@ -78,5 +91,27 @@ export const UNCLASSIFIED_LABEL = 'Unclassified';
 export function normalizeSector(raw: string | null | undefined): Sector | null {
   const value = (raw ?? '').trim();
   if (!value || isUnclassified(value)) return null;
-  return SECTORS.find((s) => s.toLowerCase() === value.toLowerCase()) ?? null;
+  const key = value.toLowerCase();
+  return SECTORS.find((s) => s.toLowerCase() === key) ?? LEGACY_SECTORS[key] ?? null;
+}
+
+/** Longest custom sector a person may type; anything longer is a note, not a category. */
+const MAX_CUSTOM_SECTOR = 40;
+
+/**
+ * A sector typed by hand in the Edit Security dialog's "Custom…" option.
+ *
+ * The closed list above stays the default, but a security with no ticker (a
+ * 401(k) trust, a bank CD) can need a category the list lacks. To keep the
+ * reason the list exists — no second wedge for the same thing spelled
+ * differently — a typed value snaps onto the vocabulary, then onto any custom
+ * sector already in use (`inUse`), case-insensitively, before it is accepted
+ * as new. Returns null for a placeholder or an over-long value.
+ */
+export function normalizeCustomSector(raw: string | null | undefined, inUse: readonly string[] = []): string | null {
+  const value = (raw ?? '').trim().replace(/\s+/g, ' ');
+  if (!value || isUnclassified(value) || value.length > MAX_CUSTOM_SECTOR) return null;
+  const known = normalizeSector(value);
+  if (known) return known;
+  return inUse.find((s) => s.trim().toLowerCase() === value.toLowerCase())?.trim() ?? value;
 }

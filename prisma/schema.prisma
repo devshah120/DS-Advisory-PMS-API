@@ -1047,6 +1047,38 @@ model InstrumentProfile {
   /// When `classificationSource` last decided the sector.
   classifiedAt         DateTime?
 
+  // ── Manual security master (EditSecurityModal) ────────────────────────────
+  //
+  // Every field below is optional and a plain string, never an enum: an older
+  // deployed build reading a row written by a newer one must not throw (see the
+  // enum-deploy-ordering note). Read them through services/securityMaster.ts.
+
+  /// Set when a person edited this security in the Edit Security dialog. Locks
+  /// the WHOLE record (name, asset class, sector, cap/type, price) against the
+  /// classifier, the OpenFIGI resolver and the nightly provider sync.
+  isManualOverride Boolean?
+  /// EQUITY | FIXED_INCOME | COMMODITIES | CASH. Separate from `assetClass`,
+  /// whose enum describes the wrapper (ETF/FUND) rather than what it holds.
+  assetCategory    String?
+  /// The Cap/Type line a holdings export prints instead of a size band:
+  /// 'Large Cap' … 'Bond ETF', 'Commodity ETF', 'Individual Bond / CD',
+  /// 'Index Trust', 'Delisted'. Null = band it from the live market cap.
+  instrumentType   String?
+  /// LIVE_MARKET (default, also when null) | MANUAL_PRICE | PAR_FIXED.
+  pricingMode      String?
+  /// The price MANUAL_PRICE values at. 0 is valid: a delisted, worthless line.
+  manualPrice      Float?
+  manualPriceSetAt DateTime?
+
+  /// Bloomberg OpenFIGI mapping for a CUSIP/ISIN symbol (services/openFigiService.ts).
+  figi             String?
+  /// OpenFIGI marketSector: Equity | Corp | Govt | Muni | Mtge | Comdty | M-Mkt …
+  figiMarketSector String?
+  /// OpenFIGI securityType: 'Common Stock', 'ETP', 'US DOMESTIC', 'CD' …
+  figiSecurityType String?
+  /// Last OpenFIGI attempt, answered or not — the resolver backs off on it.
+  figiCheckedAt    DateTime?
+
   // ── Security-master identity (Corporate Action Engine, PART 46) ───────────
   //
   // A ticker is not an identity: it changes at a rename, and it is REUSED by
