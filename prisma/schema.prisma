@@ -1557,10 +1557,11 @@ model DailyMarketEod {
 
 /// The last completed market scan: one row per stock, gzipped JSON.
 ///
-/// A single document, replaced whole, so a reader gets one scan or the previous
-/// one and never a half-written mixture.
+/// A single document per market, replaced whole, so a reader gets one scan or
+/// the previous one and never a half-written mixture.
 model MarketScanSnapshot {
-  /// Always "latest".
+  /// "latest" for NSE and BSE; "us-latest" for NYSE and Nasdaq, whose
+  /// `missing` lists tickers Yahoo could not supply rather than dates.
   id       String   @id @map("_id")
   /// The session scanned, YYYY-MM-DD.
   asOf     String
@@ -1573,6 +1574,45 @@ model MarketScanSnapshot {
   computedAt DateTime @default(now())
 
   @@map("market_scan_snapshots")
+}
+
+/// The US Market Scanner's rolling year of daily bars: one document per stock,
+/// about 1,100 of them (S&P 500, Russell 1000, Nasdaq-100, plus every US
+/// ticker a client holds or a watchlist tracks).
+///
+/// By stock rather than by session, unlike daily_market_eod, because the
+/// source differs: Yahoo answers per stock, with history already restated for
+/// splits. A split after the stored history is handled by fetching that one
+/// stock's year again, which only a per-stock document makes cheap.
+///
+/// `bars` is gzipped JSON, one array per column (d, h, l, c, v), oldest first.
+/// The scan itself is written to market_scan_snapshots under `_id` "us-latest".
+/// The ticker is the `_id`, so no index needs creating.
+model DailyUsMarketEod {
+  /// Yahoo ticker: AAPL, BRK-B.
+  id        String    @id @map("_id")
+  name      String
+  /// NYSE, NASDAQ or CBOE; null for an OTC or fund quote the scan leaves out.
+  exchange  String?
+  /// Yahoo's exchange name (NasdaqGS, NYSEArca), for TradingView's prefix.
+  listing   String?
+  /// STOCK, ETF, or OTHER for a mutual fund or index the scan leaves out.
+  kind      String
+  /// GICS sector from the index list, where there is one.
+  sector    String?
+  /// Why it is covered: SP500, R1000, NDX, HELD, WATCH.
+  sources   String[]
+  bars      Bytes?
+  /// Last bar stored, YYYY-MM-DD.
+  lastDate  String?
+  /// Splits Yahoo reported for it: [{ date, ratio }].
+  splits    Json?
+  fetchedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("daily_us_market_eod")
 }
 
 /// Precomputed rollups. MongoDB has no GROUP BY across relations, so house-level
