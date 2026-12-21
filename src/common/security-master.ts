@@ -29,6 +29,7 @@ export const INSTRUMENT_TYPES = [
   'Bond ETF',
   'Commodity ETF',
   'Individual Bond / CD',
+  'Cash / Money Market',
   'Index Trust',
   'Delisted',
 ] as const;

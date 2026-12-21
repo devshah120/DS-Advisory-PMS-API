@@ -45,6 +45,12 @@ export class SecurityMasterController {
     return this.securities.resolveIdentifiers({ symbols, force: true });
   }
 
+  /** A name from OpenFIGI or SEC EDGAR for the dialog to offer. Saves nothing. */
+  @Get(':symbol/name-suggestion')
+  suggestName(@Param('symbol') symbol: string, @Req() req: AuthedRequest) {
+    return this.securities.suggestName(symbol, req.user);
+  }
+
   @Get(':symbol')
   get(@Param('symbol') symbol: string, @Req() req: AuthedRequest) {
     return this.securities.get(symbol, req.user);

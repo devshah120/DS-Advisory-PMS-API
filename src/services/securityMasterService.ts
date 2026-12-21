@@ -19,6 +19,7 @@ import {
 } from '../common/security-master';
 import { derive } from '../holdings/ledger-replay';
 import { OpenFigiService, FigiJob, jobFor } from './openFigiService';
+import { EdgarCusipService, isEquityClass } from './edgarCusipService';
 import { SectorClassifierService, isUnmapped } from './sectorClassifierService';
 import { UpdateSecurityDto } from './dto/update-security.dto';
 
@@ -85,7 +86,9 @@ export interface ResolveReport {
     sector: string | null;
     assetCategory: string | null;
     instrumentType: string | null;
+    /** Empty when the name came from EDGAR, which has no FIGI. */
     figi: string;
+    source: 'OPENFIGI' | 'EDGAR';
   }>;
   unresolved: string[];
   dryRun: boolean;
@@ -109,6 +112,7 @@ export class SecurityMasterService {
     private market: MarketService,
     private figi: OpenFigiService,
     private classifier: SectorClassifierService,
+    private edgar?: EdgarCusipService,
   ) {}
 
   // ─── Layer 3: the Edit Security dialog ────────────────────────────────────
@@ -255,13 +259,34 @@ export class SecurityMasterService {
     return out;
   }
 
-  // ─── Layer 2: OpenFIGI ─────────────────────────────────────────────────────
+  /**
+   * A name for the dialog's "Look up" link: OpenFIGI, then SEC EDGAR for a
+   * CUSIP. Writes nothing — the person decides whether to take it.
+   */
+  async suggestName(symbol: string, actor: Actor): Promise<{ name: string | null; source: 'OPENFIGI' | 'EDGAR' | null }> {
+    const ticker = this.ticker(symbol);
+    await this.assertHolds(ticker, actor);
+    const kind = identifierKind(ticker);
+    if (!kind && marketForSymbol(ticker) !== 'US') return { name: null, source: null };
+
+    const figi = (await this.figi.map([jobFor(ticker, kind)])).get(ticker);
+    if (figi?.name && !isMissingName(figi.name, ticker)) return { name: figi.name, source: 'OPENFIGI' };
+    if (kind === 'CUSIP' && this.edgar) {
+      const issuer = await this.edgar.issuer(ticker);
+      if (issuer && !isMissingName(issuer.name, ticker)) return { name: issuer.name, source: 'EDGAR' };
+    }
+    return { name: null, source: null };
+  }
+
+  // ─── Layer 2: OpenFIGI, then SEC EDGAR ─────────────────────────────────────
 
   /**
    * Asks OpenFIGI about every open holding whose symbol is a CUSIP or ISIN and
    * still lacks a name or a sector (`symbols` narrows it; `force` ignores the
-   * 7-day back-off). Manual overrides are never touched. The weekly job, the
-   * backfill script and the desk's button all land here.
+   * 7-day back-off), then SEC EDGAR's 13F filings for a CUSIP OpenFIGI does
+   * not know. A manual override is touched only to fill a name that is still
+   * the bare code: nobody chose that. The weekly job, the backfill script and
+   * the desk's button all land here.
    */
   async resolveIdentifiers(
     opts: { symbols?: string[]; force?: boolean; dryRun?: boolean; includeTickers?: boolean } = {},
@@ -281,7 +306,7 @@ export class SecurityMasterService {
     for (const symbol of symbols) {
       if (isMutualFundSymbol(symbol)) continue;
       const profile = profiles.get(symbol);
-      if (profile?.isManualOverride) continue;
+      if (profile?.isManualOverride && !isMissingName(profile.company, symbol)) continue;
       const kind = identifierKind(symbol);
       // A plain ticker is asked about only when a failed quote triggered this
       // (includeTickers), and only on the US composite OpenFIGI can map it to.
@@ -305,6 +330,14 @@ export class SecurityMasterService {
       const symbol = job.idValue;
       const r = answers.get(symbol);
       if (!r) {
+        // OpenFIGI drops delisted stocks; a 13F that once held it still names it.
+        const issuer = job.idType === 'ID_CUSIP' && this.edgar ? await this.edgar.issuer(symbol) : null;
+        if (issuer && !isMissingName(issuer.name, symbol)) {
+          const assetCategory = isEquityClass(issuer.titleOfClass) ? 'EQUITY' : null;
+          report.resolved.push({ symbol, name: issuer.name, sector: null, assetCategory, instrumentType: null, figi: '', source: 'EDGAR' });
+          if (!dryRun) await this.writeName(symbol, issuer.name, assetCategory, `EDGAR ${issuer.source}`);
+          continue;
+        }
         report.unresolved.push(symbol);
         // Back off on a known profile; a symbol with none is backed off in
         // memory only, rather than creating an empty profile that would then
@@ -333,6 +366,7 @@ export class SecurityMasterService {
         assetCategory: r.assetCategory,
         instrumentType: r.instrumentType,
         figi: r.figi,
+        source: 'OPENFIGI',
       });
       if (!dryRun) await this.writeFigi(symbol, profiles.get(symbol) ?? null, { ...r, sector, industry });
     }
@@ -371,7 +405,11 @@ export class SecurityMasterService {
     const now = new Date();
     // Re-read: a person may have saved the dialog while OpenFIGI was answering.
     const fresh = await this.prisma.instrumentProfile.findUnique({ where: { symbol } });
-    if (fresh?.isManualOverride) return;
+    if (fresh?.isManualOverride) {
+      // Their sector, Cap/Type and price stand; only a name they left as the code is filled.
+      await this.writeName(symbol, r.name, null, 'OpenFIGI');
+      return;
+    }
     const current = fresh ?? existing;
 
     const fillName = !current || isMissingName(current.company, symbol);
@@ -432,6 +470,50 @@ export class SecurityMasterService {
       if (Object.keys(data).length) await this.prisma.holding.update({ where: { id: row.id }, data });
     }
     this.market.invalidate(symbol);
+  }
+
+  /**
+   * Fills a missing name (and, when unset, the asset class) from a name-only
+   * source: EDGAR, or OpenFIGI on a locked record. Never replaces a real name,
+   * and never touches a locked record's other fields.
+   */
+  private async writeName(symbol: string, name: string, assetCategory: string | null, source: string): Promise<void> {
+    const current = await this.prisma.instrumentProfile.findUnique({ where: { symbol } });
+    const fillName = !current || isMissingName(current.company, symbol);
+    if (fillName || (assetCategory && current && !current.assetCategory && !current.isManualOverride)) {
+      const fields = {
+        figiCheckedAt: new Date(),
+        ...(fillName ? { company: name } : {}),
+        ...(assetCategory && !current?.assetCategory && !current?.isManualOverride ? { assetCategory } : {}),
+      };
+      if (current) {
+        await this.prisma.instrumentProfile.update({ where: { symbol }, data: fields });
+      } else {
+        const holding = await this.prisma.holding.findFirst({ where: { ticker: symbol } });
+        const kind = identifierKind(symbol);
+        await this.prisma.instrumentProfile.create({
+          data: {
+            symbol,
+            company: name,
+            sector: 'Unclassified',
+            industry: 'Unclassified',
+            country: holding?.country || 'Unknown',
+            exchange: holding?.exchange || 'Unknown',
+            market: marketForSymbol(symbol),
+            ...(kind === 'CUSIP' ? { cusip: symbol } : kind === 'ISIN' ? { isin: symbol } : {}),
+            ...fields,
+          },
+        });
+      }
+    }
+    if (!fillName) return;
+
+    const rows = await this.prisma.holding.findMany({ where: { ticker: symbol }, select: { id: true, company: true } });
+    for (const row of rows) {
+      if (isMissingName(row.company, symbol)) await this.prisma.holding.update({ where: { id: row.id }, data: { company: name } });
+    }
+    this.market.invalidate(symbol);
+    this.logger.log(`Named ${symbol} "${name}" from ${source}`);
   }
 
   // ─── helpers ───────────────────────────────────────────────────────────────

@@ -1062,7 +1062,8 @@ model InstrumentProfile {
   assetCategory    String?
   /// The Cap/Type line a holdings export prints instead of a size band:
   /// 'Large Cap' … 'Bond ETF', 'Commodity ETF', 'Individual Bond / CD',
-  /// 'Index Trust', 'Delisted'. Null = band it from the live market cap.
+  /// 'Cash / Money Market', 'Index Trust', 'Delisted'. Null = band it from
+  /// the live market cap.
   instrumentType   String?
   /// LIVE_MARKET (default, also when null) | MANUAL_PRICE | PAR_FIXED.
   pricingMode      String?
