@@ -24,6 +24,8 @@ const ARCHIVE = 'https://www.sec.gov/Archives/edgar/data';
 const TIMEOUT_MS = 10_000;
 /** 13F documents read per CUSIP: enough for the names to agree, few enough to stay polite. */
 const DOCS_PER_CUSIP = 3;
+/** How far back the "still listed lately?" search looks. */
+const RECENT_YEARS = 3;
 
 export interface EdgarIssuer {
   name: string;
@@ -31,6 +33,12 @@ export interface EdgarIssuer {
   titleOfClass: string | null;
   /** The filing the name was read from, for the log. */
   source: string;
+  /**
+   * The newest 13F seen listing the CUSIP (YYYY-MM-DD). An old date is a
+   * warning: CUSIPs of dead issuers get reissued, so a 2015 stock name may not
+   * be what holds the number today.
+   */
+  lastFiled: string | null;
 }
 
 /** One search hit: enough to build the document's archive URL. */
@@ -38,6 +46,7 @@ export interface EdgarHit {
   cik: string;
   adsh: string;
   file: string;
+  fileDate: string | null;
 }
 
 /** `{_id: 'adsh:file', _source: {ciks, adsh}}` → the archive URL's parts. */
@@ -50,7 +59,8 @@ export function hitsOf(body: unknown): EdgarHit[] {
     const file = id.includes(':') ? id.slice(id.indexOf(':') + 1) : '';
     const cik = String(h?._source?.ciks?.[0] ?? '').replace(/^0+/, '');
     const adsh = String(h?._source?.adsh ?? '');
-    if (file && cik && adsh) out.push({ cik, adsh, file });
+    const fileDate = typeof h?._source?.file_date === 'string' ? h._source.file_date : null;
+    if (file && cik && adsh) out.push({ cik, adsh, file, fileDate });
   }
   return out;
 }
@@ -142,15 +152,22 @@ export class EdgarCusipService {
     }
     const q = new URLSearchParams({ q: `"${cusip}"`, forms: '13F-HR' });
     const body = await this.getJson(`${SEARCH}?${q}`);
-    const hits = hitsOf(body).slice(0, DOCS_PER_CUSIP);
-    if (hits.length === 0) return null;
+    const all = hitsOf(body);
+    if (all.length === 0) return null;
+    // The page is ranked by relevance, not date, so its newest filing can be
+    // years short of the real last mention; a second, date-bounded search
+    // answers "listed in the last few years?" exactly.
+    const newest = (hits: EdgarHit[]) => hits.map((h) => h.fileDate).filter((d): d is string => !!d).sort().pop() ?? null;
+    const since = new Date(Date.now() - RECENT_YEARS * 365.25 * 86_400_000).toISOString().slice(0, 10);
+    const recentQ = new URLSearchParams({ q: `"${cusip}"`, forms: '13F-HR', dateRange: 'custom', startdt: since, enddt: new Date().toISOString().slice(0, 10) });
+    const lastFiled = newest(hitsOf(await this.getJson(`${SEARCH}?${recentQ}`))) ?? newest(all);
 
     const rows: Array<EdgarIssuer> = [];
-    for (const hit of hits) {
+    for (const hit of all.slice(0, DOCS_PER_CUSIP)) {
       const url = archiveUrl(hit);
       const doc = await this.getText(url);
       const row = doc ? issuerRowFor(doc, cusip) : null;
-      if (row) rows.push({ name: cleanIssuerName(row.name), titleOfClass: row.titleOfClass, source: url });
+      if (row) rows.push({ name: cleanIssuerName(row.name), titleOfClass: row.titleOfClass, source: url, lastFiled });
     }
     const name = agreedName(rows.map((r) => r.name));
     return name ? (rows.find((r) => r.name === name) ?? null) : null;

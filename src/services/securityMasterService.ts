@@ -263,7 +263,10 @@ export class SecurityMasterService {
    * A name for the dialog's "Look up" link: OpenFIGI, then SEC EDGAR for a
    * CUSIP. Writes nothing — the person decides whether to take it.
    */
-  async suggestName(symbol: string, actor: Actor): Promise<{ name: string | null; source: 'OPENFIGI' | 'EDGAR' | null }> {
+  async suggestName(
+    symbol: string,
+    actor: Actor,
+  ): Promise<{ name: string | null; source: 'OPENFIGI' | 'EDGAR' | null; lastFiled?: string | null }> {
     const ticker = this.ticker(symbol);
     await this.assertHolds(ticker, actor);
     const kind = identifierKind(ticker);
@@ -273,7 +276,7 @@ export class SecurityMasterService {
     if (figi?.name && !isMissingName(figi.name, ticker)) return { name: figi.name, source: 'OPENFIGI' };
     if (kind === 'CUSIP' && this.edgar) {
       const issuer = await this.edgar.issuer(ticker);
-      if (issuer && !isMissingName(issuer.name, ticker)) return { name: issuer.name, source: 'EDGAR' };
+      if (issuer && !isMissingName(issuer.name, ticker)) return { name: issuer.name, source: 'EDGAR', lastFiled: issuer.lastFiled };
     }
     return { name: null, source: null };
   }
@@ -284,9 +287,9 @@ export class SecurityMasterService {
    * Asks OpenFIGI about every open holding whose symbol is a CUSIP or ISIN and
    * still lacks a name or a sector (`symbols` narrows it; `force` ignores the
    * 7-day back-off), then SEC EDGAR's 13F filings for a CUSIP OpenFIGI does
-   * not know. A manual override is touched only to fill a name that is still
-   * the bare code: nobody chose that. The weekly job, the backfill script and
-   * the desk's button all land here.
+   * not know. A manual override is touched only for OpenFIGI to fill a name
+   * that is still the bare code (nobody chose that); EDGAR never writes to one.
+   * The weekly job, the backfill script and the desk's button all land here.
    */
   async resolveIdentifiers(
     opts: { symbols?: string[]; force?: boolean; dryRun?: boolean; includeTickers?: boolean } = {},
@@ -331,7 +334,10 @@ export class SecurityMasterService {
       const r = answers.get(symbol);
       if (!r) {
         // OpenFIGI drops delisted stocks; a 13F that once held it still names it.
-        const issuer = job.idType === 'ID_CUSIP' && this.edgar ? await this.edgar.issuer(symbol) : null;
+        // Not onto a record a person set by hand: EDGAR's name can be a reissued
+        // CUSIP's old issuer, which the dialog shows with its date for them to judge.
+        const locked = !!profiles.get(symbol)?.isManualOverride;
+        const issuer = job.idType === 'ID_CUSIP' && this.edgar && !locked ? await this.edgar.issuer(symbol) : null;
         if (issuer && !isMissingName(issuer.name, symbol)) {
           const assetCategory = isEquityClass(issuer.titleOfClass) ? 'EQUITY' : null;
           report.resolved.push({ symbol, name: issuer.name, sector: null, assetCategory, instrumentType: null, figi: '', source: 'EDGAR' });
