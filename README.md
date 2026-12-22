@@ -1,6 +1,6 @@
 # Atlas PMS — API
 
-Backend for the **Giriraj Global Consultants** portfolio management system. It handles clients, the transaction ledger, holdings, pricing, corporate actions, performance (XIRR), reports, research feeds, broker sync and subscriptions, for an **Indian book (INR)** and a **US book (USD)**.
+Backend for the **Orbit360** portfolio management system. It handles clients, the transaction ledger, holdings, pricing, corporate actions, performance (XIRR), reports, research feeds, broker sync and subscriptions, for an **Indian book (INR)** and a **US book (USD)**.
 
 The web app lives in [DS-Advisory-PMS](https://github.com/devshah120/DS-Advisory-PMS).
 

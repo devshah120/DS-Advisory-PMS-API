@@ -183,7 +183,7 @@ export class UsMarketScannerService {
   private async indexMembers(index: UsIndex) {
     try {
       const res = await fetch(INDEX_PAGES[index], {
-        headers: { 'User-Agent': 'GGC-PMS-market-scanner/1.0', Accept: 'text/html' },
+        headers: { 'User-Agent': 'Orbit360-PMS-market-scanner/1.0', Accept: 'text/html' },
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);

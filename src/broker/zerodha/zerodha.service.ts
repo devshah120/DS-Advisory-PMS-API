@@ -517,7 +517,7 @@ export class ZerodhaService {
   }
 
   /**
-   * Finds the GGC symbol for each fill that has none: by ISIN, preferring the
+   * Finds the Orbit360 symbol for each fill that has none: by ISIN, preferring the
    * listing the client's ledger already uses, then by exchange symbol. A name
    * that cannot be confirmed stays open for a person rather than being guessed.
    */
@@ -564,7 +564,7 @@ export class ZerodhaService {
 
   /* ── Comparison ────────────────────────────────────────────────────────── */
 
-  /** Compares the last reading with GGC's book at the close before it, and keeps the result. */
+  /** Compares the last reading with Orbit360's book at the close before it, and keeps the result. */
   private async compare(clientId: string): Promise<void> {
     const snapshot = await this.latestSnapshot(clientId);
     if (!snapshot) return;

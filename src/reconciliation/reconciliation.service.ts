@@ -24,7 +24,7 @@ import {
 const ISIN_RE = /^[A-Z]{2}[A-Z0-9]{9}\d$/;
 
 /**
- * Most statements quote fewer than this many securities GGC does not hold. The
+ * Most statements quote fewer than this many securities Orbit360 does not hold. The
  * cap stops a whole-family eCAS uploaded against the wrong client from turning
  * into hundreds of Yahoo calls.
  */
@@ -57,7 +57,7 @@ export interface ReconciliationContext {
    * discloses the difference rather than choosing one figure.
    */
   storedQuantities: Record<string, number>;
-  /** ISIN on the statement → the symbol GGC trades it under. */
+  /** ISIN on the statement → the symbol Orbit360 trades it under. */
   symbolByIsin: Record<string, string>;
   /** Normalised statement ticker → qualified symbol (RELIANCE → RELIANCE.NS). */
   symbolByTicker: Record<string, string>;
@@ -94,11 +94,11 @@ export function replayProblem(
 }
 
 /**
- * Lines a broker or depository statement up with the GGC book.
+ * Lines a broker or depository statement up with the Orbit360 book.
  *
  * The comparison itself runs in the browser (reconciliationEngine.ts), on the
  * rows it parsed from the upload. This service supplies what only the server
- * can: the book replayed to the statement date, the ISINs behind GGC's
+ * can: the book replayed to the statement date, the ISINs behind Orbit360's
  * symbols, and quotes for securities the book does not hold. It also books
  * the fixes. Each fix goes through a write path that moves the ledger and
  * the stored Holding together.

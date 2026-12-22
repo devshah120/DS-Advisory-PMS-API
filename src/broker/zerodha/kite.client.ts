@@ -21,7 +21,7 @@ export interface KiteSession {
 
 /**
  * The read-only part of Kite Connect v3. There is deliberately no order method:
- * GGC reads an account and never trades in it.
+ * Orbit360 reads an account and never trades in it.
  */
 @Injectable()
 export class KiteClient {

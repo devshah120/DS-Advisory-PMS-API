@@ -26,7 +26,7 @@ export class ReconciliationController {
   constructor(private service: ReconciliationService) {}
 
   /**
-   * The GGC side of a reconciliation: the book replayed to `date`, with ISINs,
+   * The Orbit360 side of a reconciliation: the book replayed to `date`, with ISINs,
    * plus symbol mapping and quotes for what the statement lists. POST because
    * the statement's identifiers can run to hundreds and do not fit a URL.
    */

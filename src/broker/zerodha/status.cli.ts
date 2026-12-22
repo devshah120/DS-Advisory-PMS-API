@@ -60,7 +60,7 @@ async function main() {
       else {
         console.log(`  Holdings at the close of ${r.asOf}: ${r.matched} match, ${r.mismatched} differ, ${r.unexplained} unexplained.`);
         for (const x of r.rows.filter((x) => x.status !== 'MATCHED')) {
-          console.log(`    ${x.symbol}: Zerodha ${x.zerodha}, GGC ${x.ggc}${x.explainedByTrades ? ' (trades waiting account for it)' : ''}`);
+          console.log(`    ${x.symbol}: Zerodha ${x.zerodha}, Orbit360 ${x.ggc}${x.explainedByTrades ? ' (trades waiting account for it)' : ''}`);
         }
       }
       console.log('');

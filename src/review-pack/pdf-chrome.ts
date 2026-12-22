@@ -76,7 +76,7 @@ export const COL_W = (CONTENT_W - GUTTER) / 2;
 const pageW = (doc: jsPDF) => doc.internal.pageSize.getWidth();
 const pageH = (doc: jsPDF) => doc.internal.pageSize.getHeight();
 
-export const FIRM_NAME = 'Giriraj Global Consultants';
+export const FIRM_NAME = 'Orbit360';
 
 /** The one line every document closes on. */
 export const DISCLAIMER = 'Generated for informational and reporting purposes only.';

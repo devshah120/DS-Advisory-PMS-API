@@ -115,7 +115,7 @@ main{background:#fff;border:1px solid #DDE3EA;border-radius:12px;padding:28px;ma
 
 /**
  * Where Zerodha sends the browser after a login. Public, because the person
- * logging in is usually the client on their own phone, with no GGC account.
+ * logging in is usually the client on their own phone, with no Orbit360 account.
  * See ZerodhaService.signState for what makes that safe.
  */
 @Controller('broker/zerodha-callback')

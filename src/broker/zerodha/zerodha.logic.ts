@@ -88,7 +88,7 @@ const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
  * Kite splits one position over several fields. `quantity` is only the settled,
  * free part: shares bought yesterday (t1), pledged (collateral) and bought on
  * margin (mtf) are counted elsewhere, and shares sold today move to `used`.
- * Comparing the open with GGC's previous close keeps today's trades out of the
+ * Comparing the open with Orbit360's previous close keeps today's trades out of the
  * comparison, so a trade waiting to be booked is never reported as a mismatch.
  */
 export function ownedAtOpen(h: KiteHolding): number {
@@ -183,7 +183,7 @@ export interface KiteTrade {
   exchange_timestamp?: string;
 }
 
-/** Shares and ETFs only. Futures, options, currency and commodities are not in a GGC book. */
+/** Shares and ETFs only. Futures, options, currency and commodities are not in an Orbit360 book. */
 const CASH_EXCHANGES = new Set(['NSE', 'BSE']);
 
 export function fromKiteTrades(trades: KiteTrade[], fallbackDay: string): { fills: FillInput[]; otherSegments: number } {
@@ -219,7 +219,7 @@ export function fromKiteTrades(trades: KiteTrade[], fallbackDay: string): { fill
 export const fillId = (clientId: string, f: FillInput) =>
   `${clientId}:${f.day}:${f.exchange}:${f.tradeId.replace(/^0+(?=.)/, '')}:${f.side}`;
 
-/** RELIANCE-BE is RELIANCE in another series. Emerge names keep -SM/-ST, as GGC's symbols do. */
+/** RELIANCE-BE is RELIANCE in another series. Emerge names keep -SM/-ST, as Orbit360's symbols do. */
 export const stripSeries = (symbol: string) => symbol.toUpperCase().replace(/-(EQ|BE|BZ|BL|IL)$/, '');
 
 /** The symbol with every series gone, to line up the API and the tradebook. */
@@ -576,9 +576,9 @@ export interface ReconcileRow {
   company: string;
   zerodha: number;
   ggc: number;
-  /** Zerodha − GGC. */
+  /** Zerodha − Orbit360. */
   diff: number;
-  /** diff at GGC's close; null when unpriced. */
+  /** diff at Orbit360's close; null when unpriced. */
   value: number | null;
   status: HoldingStatus;
   /** The unbooked Zerodha trades of earlier days add up to exactly this gap. */
@@ -595,10 +595,10 @@ export interface ReconcileReport {
   mismatched: number;
   /** Mismatches no waiting trade accounts for. */
   unexplained: number;
-  /** Value of what both books cover, at GGC's closes and each side's own quantities. */
+  /** Value of what both books cover, at Orbit360's closes and each side's own quantities. */
   ggcValue: number;
   zerodhaValue: number;
-  /** GGC funds Zerodha does not report: held with the fund house, so not compared. */
+  /** Orbit360 funds Zerodha does not report: held with the fund house, so not compared. */
   fundsElsewhere: number;
 }
 

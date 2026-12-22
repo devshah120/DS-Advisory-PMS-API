@@ -71,7 +71,7 @@ export class ReviewPackPdfService {
     const doc = newDoc();
     doc.setProperties({
       title: `Client Review Pack — ${portfolioAnalysis.subjectName} — ${portfolioAnalysis.periodLabel}`,
-      author: 'Giriraj Global Consultants',
+      author: 'Orbit360',
       subject: 'Client Review Pack',
     });
 

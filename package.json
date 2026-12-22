@@ -1,8 +1,8 @@
 {
   "name": "ggc-pms-backend",
   "version": "1.0.0",
-  "description": "Giriraj Global Consultants - Portfolio Management System Backend",
-  "author": "Giriraj Global Consultants",
+  "description": "Orbit360 - Portfolio Management System Backend",
+  "author": "Orbit360",
   "private": true,
   "license": "UNLICENSED",
   "scripts": {

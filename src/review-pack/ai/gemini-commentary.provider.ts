@@ -9,8 +9,7 @@ import { AICommentaryOutput, CommentaryInput } from '../review-pack.types';
  * investment advice, mentioning the software stack) called out elsewhere in
  * the spec.
  */
-const SYSTEM_PROMPT = `You are an investment portfolio reporting assistant for Giriraj Global
-Consultants.
+const SYSTEM_PROMPT = `You are an investment portfolio reporting assistant for Orbit360.
 
 Write concise, professional portfolio commentary for a client review
 report.
