@@ -5,9 +5,7 @@
  * scheduler imports a provider directly or knows FMP exists. They depend on
  * this interface and on `NormalizedCorporateAction`, never on a vendor's
  * response shape. Adding a source means writing one class and registering it;
- * no other file changes. This is the same discipline
- * `FundamentalsProvider` already establishes in this codebase, and it is
- * followed here deliberately rather than reinvented.
+ * no other file changes.
  *
  * ── Why every method returns [] rather than throwing ────────────────────────
  *

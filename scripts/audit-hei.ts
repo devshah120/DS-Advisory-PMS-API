@@ -40,8 +40,6 @@ async function main() {
   const symbolModels = [
     ['PriceBar', prisma.priceBar],
     ['InstrumentProfile', prisma.instrumentProfile],
-    ['FundamentalSnapshot', prisma.fundamentalSnapshot],
-    ['FundamentalScore', prisma.fundamentalScore],
   ] as const;
 
   for (const [name, model] of symbolModels) {

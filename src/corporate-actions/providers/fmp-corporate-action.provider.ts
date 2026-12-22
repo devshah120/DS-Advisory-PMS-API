@@ -9,8 +9,7 @@
  *
  * ── Rate limiting, caching and backoff (PART 48) ────────────────────────────
  *
- * The gate below is the same shape as FmpFundamentalsProvider's, and shares
- * its reasoning: FMP rate-limits per API KEY, not per endpoint, so serialising
+ * FMP rate-limits per API KEY, not per endpoint, so serialising
  * every outbound call behind one interval is the only thing that reliably
  * prevents a 429. A response cache sits in front of it so that a sweep
  * repeated within the TTL costs nothing, and 429/5xx responses retry with

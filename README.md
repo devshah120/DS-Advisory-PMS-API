@@ -9,7 +9,7 @@ The web app lives in [DS-Advisory-PMS](https://github.com/devshah120/DS-Advisory
 - **NestJS 10** with TypeScript; scheduled jobs use `@nestjs/schedule`
 - **MongoDB** through **Prisma 5** (`prisma/schema.prisma`)
 - **JWT auth** with passport; two-factor sign-in (TOTP) via `otplib` in `users/security.service.ts`
-- **Market data:** Yahoo Finance (prices and caps), AMFI (mutual fund NAVs), NSE and BSE (bhavcopy, filings), OpenFIGI (CUSIP and ISIN lookup), FMP and Finnhub (fundamentals and news)
+- **Market data:** Yahoo Finance (prices and caps), AMFI (mutual fund NAVs), NSE and BSE (bhavcopy, filings), OpenFIGI (CUSIP and ISIN lookup), FMP (events and corporate actions)
 - **Documents:** jsPDF for PDFs and `xlsx` for workbooks; pdf.js and a Python extractor for contract notes and CAS statements
 - **Other services:** Gemini for review-pack commentary (optional), Nodemailer for OTP email, Zerodha Kite for broker sync
 
@@ -38,7 +38,7 @@ npm run dev                 # http://localhost:5000/api, with watch mode
 | `SETTINGS_ENCRYPTION_KEY` | Encrypts stored settings secrets. Falls back to `JWT_SECRET` if unset, but set it explicitly in production |
 | `SUPER_ADMIN_EMAIL`, `SUPER_ADMIN_PASSWORD`, `SUPER_ADMIN_FIRST_NAME`, `SUPER_ADMIN_LAST_NAME` | Used by `npm run create:super-admin`. An existing user's password changes only if `SUPER_ADMIN_PASSWORD` is set |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM_NAME`, `SMTP_FROM_EMAIL` | Forgot-password OTP email. The code reads `SMTP_PASS`, not the `SMTP_PASSWORD` in `.env.example` |
-| `FMP_API_KEY`, `FINNHUB_API_KEY`, `OPENFIGI_API_KEY` | Fundamentals, news, identifier resolution |
+| `FMP_API_KEY`, `OPENFIGI_API_KEY` | Events, corporate actions, identifier resolution |
 | `SEC_USER_AGENT` | Turns on the SEC EDGAR name lookup for CUSIPs OpenFIGI does not know. SEC refuses requests without a contact, so give a firm name and an email, e.g. `Firm Name ops@firm.com`. Unset: the lookup is off |
 | `COMMENTARY_PROVIDER` (`gemini` \| `fallback` \| `disabled`), `COMMENTARY_ENABLED`, `GEMINI_API_KEY`, `GEMINI_MODEL` | Review-pack AI commentary. Defaults to a deterministic template that needs no key |
 | `MF_PYTHON`, `MF_EXTRACTOR` | Python interpreter and extractor for mutual fund statements (`python/mf_extract.py`) |
@@ -73,7 +73,7 @@ npm run dev                 # http://localhost:5000/api, with watch mode
 | `portfolio-reconstruction`, `analytics` | As-of-date holdings, daily snapshots, XIRR and period performance, benchmarks |
 | `reports`, `review-pack` | Fee and tax reports; the quarterly Client Review Pack with commentary |
 | `reconciliation`, `broker` | Demat-file reconciliation; Zerodha Kite sync |
-| `dashboard`, `research`, `watchlist`, `fundamentals`, `news`, `market-scanner` | Desk and research features |
+| `dashboard`, `research`, `watchlist`, `news`, `market-scanner` | Desk and research features |
 | `common` | Prisma service, ownership scope (`ownership-scope.ts`), market scope, security master vocabulary |
 
 ## Scheduled jobs

@@ -5,7 +5,7 @@ import { WatchlistEvent } from '../market/events.service';
 
 /**
  * The only class in the Event Center that touches Prisma for the event
- * snapshot. Mirrors ApiRepository in the Fundamentals Engine: the read path
+ * snapshot. The read path
  * (PortfolioEventsService) and the refresh path both go through here, so the
  * durable store can change without either of them knowing.
  */

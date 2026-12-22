@@ -169,7 +169,7 @@ interface TrackedTicker {
  * money is at stake in a holding whether or not anyone remembered to also
  * watchlist it, so that is the list this page has to be complete over.
  *
- * DB-first, exactly like the Fundamentals page: reads serve the EventSnapshot
+ * DB-first: reads serve the EventSnapshot
  * store and never call upstream, so the page keeps rendering when Yahoo is
  * throttling or the API just restarted. Yahoo is only ever touched by
  * refresh(), which the manual POST /events/refresh endpoint triggers.
