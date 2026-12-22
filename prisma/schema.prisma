@@ -80,6 +80,16 @@ model User {
   clientId String?
   client   Client? @relation(fields: [clientId], references: [id], onDelete: Cascade)
 
+  /// RM / Analyst logins only (role RESEARCH_ANALYST): the Advisor / Principal
+  /// (a PORTFOLIO_MANAGER) this RM works under. The RM sees exactly the clients
+  /// of that principal that list the RM in Client.assignedUserIds, and nothing
+  /// else. A plain id, not a relation: like Client.ownerId it would need
+  /// NoAction on MongoDB anyway, and UsersService.deleteUser refuses to delete a
+  /// principal who still has RMs, which is the real guarantee.
+  /// Null for every other role, and for an RM whose principal was never set,
+  /// which scopes them to nothing (fail closed).
+  principalId String?
+
   /// --- Seat subscription (Portfolio Managers only) ---
   ///
   /// What this manager pays the FIRM for their login. Nothing to do with
@@ -279,6 +289,12 @@ model Client {
   /// clients' data. Do not remove it on the strength of this annotation.
   ownerId String?
   owner   User?   @relation("ClientOwner", fields: [ownerId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  /// The RM / Analyst logins (User.principalId === ownerId) assigned to this
+  /// mandate. An RM sees a client only when it is listed here AND the client
+  /// belongs to their principal; see common/ownership-scope.ts. Empty for every
+  /// client created before RMs existed, which is correct: nobody is assigned.
+  assignedUserIds String[] @default([])
 
   /// The household this mandate belongs to, if any — see Family.
   ///
@@ -2384,4 +2400,64 @@ model BrokerFill {
 
   @@index([clientId, day])
   @@map("broker_fills")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Audit trail
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Append-only record of who changed what: every manual price override, every
+/// transaction edit or delete, every bulk import, and every client deletion.
+///
+/// APPEND-ONLY is enforced in code, twice: AuditService exposes only `record`
+/// and read methods, and PrismaService refuses update/upsert/delete on this
+/// model outright, so a stray `prisma.auditLog.update` fails loudly instead of
+/// rewriting history.
+///
+/// Plain ids, no relations: a line must survive its user, client or
+/// transaction being deleted (client delete is a hard cascade), and a FK with
+/// a cascade would erase precisely the record worth keeping. `entityLabel`
+/// and `actorLabel` keep the line readable after that happens.
+model AuditLog {
+  id String @id @default(cuid()) @map("_id")
+
+  /// Who. Null only for scheduler/CLI writes, which carry actorLabel 'system'.
+  userId         String?
+  actorLabel     String  @default("system")
+  /// The role at the time, e.g. 'PORTFOLIO_MANAGER'. Plain string, not the
+  /// Role enum, so a future role never makes old rows unreadable.
+  actorRole      String?
+  /// Set when a Super Admin was impersonating userId when this happened.
+  impersonatorId String?
+
+  /// 'PRICE_OVERRIDE' | 'SECURITY_EDIT' | 'TRANSACTION_UPDATE' |
+  /// 'TRANSACTION_DELETE' | 'BULK_IMPORT' | 'CLIENT_DELETE' | ... Plain string
+  /// for the same deploy-ordering reason as actorRole.
+  action String
+
+  /// What kind of thing entityId names: 'Transaction' | 'Security' | 'Client' |
+  /// 'Holding' | 'Import'.
+  entityType  String
+  entityId    String?
+  /// Human-readable name of the entity at the time (ticker, client name).
+  entityLabel String?
+  /// The mandate affected, when there is one. Drives who may read the line.
+  clientId    String?
+
+  beforeJson Json?
+  afterJson  Json?
+  /// One line for the list view, e.g. "Deleted 3 transactions".
+  summary    String?
+
+  ipAddress String?
+  userAgent String?
+
+  timestamp DateTime @default(now())
+
+  @@index([timestamp])
+  @@index([userId])
+  @@index([clientId])
+  @@index([entityType, entityId])
+  @@index([action])
+  @@map("audit_logs")
 }

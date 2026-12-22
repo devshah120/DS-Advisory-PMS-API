@@ -24,6 +24,7 @@ export interface SecurityFlags {
 }
 import * as XLSX from 'xlsx';
 import { PrismaService } from '../common/prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
 import { MarketService, QuoteUnavailableError } from '../market/market.service';
 import { MISCELLANEOUS, isUnclassified } from '../common/sectors';
 import { PortfolioReconstructionService } from '../portfolio-reconstruction/portfolio-reconstruction.service';
@@ -234,6 +235,7 @@ export class HoldingsService {
     private reconstruction: PortfolioReconstructionService,
     // Optional so the specs that build this service by hand still can.
     @Optional() private securityMaster?: SecurityMasterService,
+    @Optional() private audit?: AuditService,
   ) {}
 
   /**
@@ -613,9 +615,20 @@ export class HoldingsService {
     // nor should a manager learn that another manager's holding id exists.
     if (!existing) throw new NotFoundException(`No holding with id ${id}`);
 
-    return this.prisma.holding.delete({
+    const deleted = await this.prisma.holding.delete({
       where: { id },
     });
+    await this.audit?.record({
+      actor,
+      action: 'HOLDING_DELETE',
+      entityType: 'Holding',
+      entityId: id,
+      entityLabel: existing.ticker,
+      clientId: existing.clientId,
+      before: existing,
+      summary: `Removed position ${existing.ticker} (${existing.quantity} units)`,
+    });
+    return deleted;
   }
 
   /**
@@ -674,7 +687,7 @@ export class HoldingsService {
     // applies, so price x quantity and amount agree on every row of the blotter.
     const price = amount / quantity;
 
-    await this.prisma.transaction.update({
+    const updatedLot = await this.prisma.transaction.update({
       where: { id: lotId },
       data: {
         type: side,
@@ -684,6 +697,19 @@ export class HoldingsService {
         date: dto.date ? new Date(dto.date) : lot.date,
         description: `${side === 'SELL' ? 'Sell' : 'Buy'} ${quantity} ${holding.ticker}`,
       },
+    });
+    // A lot IS a transaction: edited from the Edit Position modal rather than
+    // the Transactions page, but the same ledger row and the same audit event.
+    await this.audit?.record({
+      actor,
+      action: 'TRANSACTION_UPDATE',
+      entityType: 'Transaction',
+      entityId: lotId,
+      entityLabel: holding.ticker,
+      clientId: holding.clientId,
+      before: lot,
+      after: updatedLot,
+      summary: `Edited ${side.toLowerCase()} lot ${holding.ticker} from Edit Position`,
     });
 
     return this.recomputeFromLedger(holding.id, holding.clientId, holding.ticker);
@@ -706,7 +732,6 @@ export class HoldingsService {
 
     const lot = await this.prisma.transaction.findFirst({
       where: { id: lotId, clientId: holding.clientId, ticker: holding.ticker },
-      select: { ticker: true, type: true, date: true, corporateActionId: true },
     });
     if (lot) await assertLedgerWritesAllowed(this.prisma, [lot]);
 
@@ -719,6 +744,16 @@ export class HoldingsService {
       },
     });
     if (count === 0) throw new NotFoundException(`No lot with id ${lotId} on this position`);
+    await this.audit?.record({
+      actor,
+      action: 'TRANSACTION_DELETE',
+      entityType: 'Transaction',
+      entityId: lotId,
+      entityLabel: holding.ticker,
+      clientId: holding.clientId,
+      before: lot,
+      summary: `Deleted ${String(lot?.type ?? 'lot').toLowerCase()} lot ${holding.ticker}${lot?.quantity != null ? ` ${lot.quantity}` : ''} from Edit Position`,
+    });
 
     return this.recomputeFromLedger(holding.id, holding.clientId, holding.ticker);
   }

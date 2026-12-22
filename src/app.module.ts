@@ -3,6 +3,8 @@ import { APP_INTERCEPTOR } from '@nestjs/core';
 import { ScheduleModule } from '@nestjs/schedule';
 import { ConfigModule } from './config/config.module';
 import { PrismaModule } from './common/prisma/prisma.module';
+import { AuditModule } from './audit/audit.module';
+import { AccessPolicyInterceptor } from './common/auth/permissions';
 import { AuthModule } from './auth/auth.module';
 import { UsersModule } from './users/users.module';
 import { ClientsModule } from './clients/clients.module';
@@ -35,6 +37,7 @@ import { ImpersonationInterceptor } from './auth/impersonation';
 @Module({
   imports: [
     ConfigModule,
+    AuditModule,
     // Enables @Cron() in SnapshotScheduler (portfolio-reconstruction module).
     // Not used anywhere else in the codebase before this change.
     ScheduleModule.forRoot(),
@@ -84,6 +87,9 @@ import { ImpersonationInterceptor } from './auth/impersonation';
     // Keeps a Super Admin acting as a manager out of that person's own
     // password, 2FA, devices and payments. See auth/impersonation.ts.
     { provide: APP_INTERCEPTOR, useClass: ImpersonationInterceptor },
+    // Role-based access control: client logins read-only, permission-gated
+    // routes (client delete, approvals, audit). See common/auth/permissions.ts.
+    { provide: APP_INTERCEPTOR, useClass: AccessPolicyInterceptor },
   ],
 })
 export class AppModule {}

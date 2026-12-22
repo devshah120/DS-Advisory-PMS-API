@@ -30,6 +30,19 @@ describe('US universe', () => {
     ]);
   });
 
+  it('leaves out SHORT Indian symbols, which fit the share-class pattern once dotted', () => {
+    // TCS.NS -> TCS-NS looked like BRK-B to the pattern; RELIANCE was only
+    // ever excluded for being too long.
+    expect(['TCS.NS', 'ITC.NS', 'SBIN.BO', 'LT.NS', 'BF-B', 'BF.B'].map((t) => isUsEquityTicker(usTicker(t)))).toEqual([
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+    ]);
+  });
+
   it('folds Yahoo exchange codes into NYSE and NASDAQ, and drops OTC', () => {
     expect(['NMS', 'NGM', 'NYQ', 'PCX', 'ASE', 'BTS', 'PNK', null].map(exchangeOf)).toEqual([
       'NASDAQ',

@@ -1,6 +1,7 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { Role } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
 import { MarketService } from '../market/market.service';
 import { Actor, clientWhere } from '../common/ownership-scope';
 import { marketForSymbol } from '../common/market-scope';
@@ -113,6 +114,9 @@ export class SecurityMasterService {
     private figi: OpenFigiService,
     private classifier: SectorClassifierService,
     private edgar?: EdgarCusipService,
+    // Optional only so module specs that don't load the global AuditModule
+    // still compile the graph; in the app it is always present.
+    @Optional() private audit?: AuditService,
   ) {}
 
   // ─── Layer 3: the Edit Security dialog ────────────────────────────────────
@@ -221,6 +225,41 @@ export class SecurityMasterService {
     );
 
     const profile = await this.prisma.instrumentProfile.findUnique({ where: { symbol: ticker } });
+
+    // A price change is the audited event the trail exists for; a name, sector
+    // or Cap/Type change is logged too, as a SECURITY_EDIT, since it moves a
+    // line between allocation buckets on every client's report.
+    const auditFields = (p: typeof existing) =>
+      p
+        ? {
+            company: p.company,
+            sector: p.sector,
+            assetCategory: p.assetCategory ?? null,
+            instrumentType: p.instrumentType ?? null,
+            pricingMode: p.pricingMode ?? 'LIVE_MARKET',
+            manualPrice: p.manualPrice ?? null,
+            isManualOverride: !!p.isManualOverride,
+          }
+        : null;
+    const before = auditFields(existing);
+    const after = auditFields(profile);
+    const changed = after
+      ? (Object.keys(after) as Array<keyof typeof after>).filter((k) => before?.[k] !== after[k])
+      : [];
+    await this.audit?.record({
+      actor,
+      action: priceChanged ? 'PRICE_OVERRIDE' : 'SECURITY_EDIT',
+      entityType: 'Security',
+      entityId: ticker,
+      entityLabel: company,
+      before,
+      after,
+      summary: priceChanged
+        ? `${ticker} priced ${pricingMode === 'LIVE_MARKET' ? 'live from the market' : pricingMode === 'PAR_FIXED' ? `at par (${price})` : `manually at ${price}`}` +
+          ` (was ${existing?.pricingMode && existing.pricingMode !== 'LIVE_MARKET' ? `${existing.pricingMode === 'PAR_FIXED' ? 'par' : 'manual'} ${existing.manualPrice ?? ''}`.trim() : 'live'}); ${rows.length} holding row(s) repriced`
+        : `${ticker} edited: ${changed.join(', ') || 'no change'}`,
+    });
+
     return { ...this.view(ticker, profile, holding, holderCount), holdingsUpdated: rows.length };
   }
 

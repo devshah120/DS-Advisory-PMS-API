@@ -1,5 +1,7 @@
 import { Transform } from 'class-transformer';
 import {
+  ArrayUnique,
+  IsArray,
   IsBoolean,
   IsString,
   IsEmail,
@@ -179,6 +181,17 @@ export class CreateClientDto {
     typeof value === 'string' && value.trim() === '' ? null : value
   )
   ownerId?: string | null;
+
+  /**
+   * The RM / Analyst logins who work this mandate ("Assigned RMs"). Each must
+   * be an RM under the client's owner. Only an Advisor / Principal or a Super
+   * Admin may set it (permission clients.assign); see ClientsService.
+   */
+  @IsArray()
+  @ArrayUnique()
+  @IsString({ each: true })
+  @IsOptional()
+  assignedUserIds?: string[];
 
   @IsEnum(ClientStatus, {
     message: 'status must be active, inactive, or closed',

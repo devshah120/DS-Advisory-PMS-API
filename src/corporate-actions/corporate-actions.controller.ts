@@ -32,6 +32,7 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { Roles, RolesGuard } from '../common/auth/roles.guard';
 import { parseMarket } from '../common/market-scope';
 import { Actor } from '../common/ownership-scope';
+import { RequirePermission } from '../common/auth/permissions';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { CorporateActionAuditService } from './audit.service';
 import { CorporateActionScheduler } from './corporate-action.scheduler';
@@ -250,6 +251,7 @@ export class CorporateActionsController {
   @Post(':id/approve')
   @UseGuards(RolesGuard)
   @Roles(...STAFF)
+  @RequirePermission('approvals')
   approve(@Req() req: AuthedRequest, @Param('id') id: string) {
     return this.service.approve(id, req.user, requestContext(req));
   }
@@ -257,6 +259,7 @@ export class CorporateActionsController {
   @Post(':id/reject')
   @UseGuards(RolesGuard)
   @Roles(...STAFF)
+  @RequirePermission('approvals')
   reject(
     @Req() req: AuthedRequest,
     @Param('id') id: string,
@@ -273,6 +276,7 @@ export class CorporateActionsController {
   @Post(':id/process')
   @UseGuards(RolesGuard)
   @Roles(...STAFF)
+  @RequirePermission('approvals')
   process(@Req() req: AuthedRequest, @Param('id') id: string) {
     return this.service.process(id, req.user, requestContext(req));
   }

@@ -8,6 +8,7 @@ import {
   Param,
   Patch,
   Post,
+  Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
@@ -16,6 +17,7 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { Roles, RolesGuard } from '../common/auth/roles.guard';
 import { AllowLapsedSeat } from '../subscription/seat-lock.interceptor';
 import { NotWhileImpersonating } from '../auth/impersonation';
+import { ClientLoginWritable } from '../common/auth/permissions';
 import { UsersService } from './users.service';
 import { SecurityService } from './security.service';
 import { UpdateProfileDto } from './dto/update-profile.dto';
@@ -68,6 +70,7 @@ export class UsersController {
   }
 
   @NotWhileImpersonating()
+  @ClientLoginWritable()
   @Patch('me')
   updateProfile(@Req() req: any, @Body() dto: UpdateProfileDto) {
     return this.usersService.updateProfile(this.userId(req), dto);
@@ -78,6 +81,7 @@ export class UsersController {
     return this.usersService.getPreferences(this.userId(req));
   }
 
+  @ClientLoginWritable()
   @Patch('me/preferences')
   updatePreferences(@Req() req: any, @Body() dto: UpdatePreferencesDto) {
     return this.usersService.updatePreferences(this.userId(req), dto);
@@ -88,12 +92,14 @@ export class UsersController {
     return this.usersService.getNotifications(this.userId(req));
   }
 
+  @ClientLoginWritable()
   @Patch('me/notifications')
   updateNotifications(@Req() req: any, @Body() dto: UpdateNotificationsDto) {
     return this.usersService.updateNotifications(this.userId(req), dto);
   }
 
   @NotWhileImpersonating()
+  @ClientLoginWritable()
   @Post('me/password')
   @HttpCode(HttpStatus.OK)
   changePassword(@Req() req: any, @Body() dto: ChangePasswordDto) {
@@ -109,6 +115,7 @@ export class UsersController {
 
   /** Mints a secret and QR code. Does not enable anything on its own. */
   @NotWhileImpersonating()
+  @ClientLoginWritable()
   @Post('me/2fa/setup')
   @HttpCode(HttpStatus.OK)
   startTwoFactorSetup(@Req() req: any) {
@@ -117,6 +124,7 @@ export class UsersController {
 
   /** Verifies the first code, then turns the factor on and returns recovery codes. */
   @NotWhileImpersonating()
+  @ClientLoginWritable()
   @Post('me/2fa/confirm')
   @HttpCode(HttpStatus.OK)
   confirmTwoFactor(@Req() req: any, @Body() dto: ConfirmTwoFactorDto) {
@@ -124,6 +132,7 @@ export class UsersController {
   }
 
   @NotWhileImpersonating()
+  @ClientLoginWritable()
   @Post('me/2fa/disable')
   @HttpCode(HttpStatus.OK)
   disableTwoFactor(@Req() req: any, @Body() dto: PasswordConfirmDto) {
@@ -131,6 +140,7 @@ export class UsersController {
   }
 
   @NotWhileImpersonating()
+  @ClientLoginWritable()
   @Post('me/2fa/recovery-codes')
   @HttpCode(HttpStatus.OK)
   regenerateRecoveryCodes(@Req() req: any, @Body() dto: PasswordConfirmDto) {
@@ -152,6 +162,7 @@ export class UsersController {
 
   /** Signs out every device except the one making the request. */
   @NotWhileImpersonating()
+  @ClientLoginWritable()
   @Delete('me/sessions')
   revokeOtherSessions(@Req() req: any) {
     return this.securityService.revokeOtherSessions(
@@ -161,6 +172,7 @@ export class UsersController {
   }
 
   @NotWhileImpersonating()
+  @ClientLoginWritable()
   @Delete('me/sessions/:id')
   revokeSession(@Req() req: any, @Param('id') id: string) {
     return this.securityService.revokeSession(this.userId(req), id);
@@ -189,6 +201,17 @@ export class UsersController {
   @Roles(Role.SUPER_ADMIN)
   assignableManagers() {
     return this.usersService.listAssignableManagers();
+  }
+
+  /**
+   * RM / Analyst logins under a principal, for a client's "Assigned RMs"
+   * field. An Advisor gets their own team; a Super Admin passes the client's
+   * owner as `principalId`.
+   */
+  @Get('team')
+  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.PORTFOLIO_MANAGER)
+  team(@Req() req: any, @Query('principalId') principalId?: string) {
+    return this.usersService.listTeam(req.user, principalId);
   }
 
   @Post()

@@ -13,6 +13,7 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import { JwtAuthGuard } from '../../auth/jwt-auth.guard';
 import { Actor } from '../../common/ownership-scope';
+import { AuditService } from '../../audit/audit.service';
 import { CommitMutualFundsDto } from './dto/commit-mutual-funds.dto';
 import { ImportMode, MutualFundImportService } from './mutual-fund-import.service';
 import { ColumnMapping } from './mf-statement';
@@ -42,7 +43,10 @@ function parseMapping(raw: unknown): Partial<ColumnMapping> | undefined {
 @Controller('imports/mutual-funds')
 @UseGuards(JwtAuthGuard)
 export class MutualFundImportController {
-  constructor(private imports: MutualFundImportService) {}
+  constructor(
+    private imports: MutualFundImportService,
+    private audit: AuditService,
+  ) {}
 
   /**
    * Reads any mutual fund statement (CAS PDF, any PDF with a holdings or
@@ -81,8 +85,10 @@ export class MutualFundImportController {
 
   /** Books the reviewed rows. Rows already on the ledger are skipped. */
   @Post('commit')
-  commit(@Body() dto: CommitMutualFundsDto, @Req() req: AuthedRequest) {
-    return this.imports.commit(dto, req.user);
+  async commit(@Body() dto: CommitMutualFundsDto, @Req() req: AuthedRequest) {
+    const result = await this.imports.commit(dto, req.user);
+    await this.audit.recordImport(req.user, 'Mutual fund statement import', result, { clientId: dto.clientId });
+    return result;
   }
 
   /** Scheme search for resolving a row by hand: name, ISIN or AMFI code. */

@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { assertLedgerWritesAllowed } from '../corporate-actions/demerger-lock';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
 import { CreateCashFlowDto } from './dto/create-cash-flow.dto';
 import { CreateDividendDto } from './dto/create-dividend.dto';
@@ -36,7 +37,30 @@ const serialize = <T extends { type: string }>(tx: T) => ({
 
 @Injectable()
 export class TransactionsService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private audit: AuditService,
+  ) {}
+
+  /** One audit line per deleted row, so each transaction's history stands alone. */
+  private async auditDeletes(rows: Array<Record<string, any>>, actor: Actor) {
+    await Promise.all(
+      rows.map((row) =>
+        this.audit.record({
+          actor,
+          action: 'TRANSACTION_DELETE',
+          entityType: 'Transaction',
+          entityId: row.id,
+          entityLabel: row.ticker ?? row.type,
+          clientId: row.clientId,
+          before: row,
+          summary: `Deleted ${String(row.type).toLowerCase()}${row.ticker ? ` ${row.ticker}` : ''}${
+            row.quantity != null ? ` ${row.quantity}` : ''
+          } on ${new Date(row.date).toISOString().slice(0, 10)}`,
+        }),
+      ),
+    );
+  }
 
   /**
    * Every write path takes `clientId` straight from the payload, so each one
@@ -339,9 +363,10 @@ export class TransactionsService {
       return current;
     }
 
+    // The whole row, not just the keys the lock needs: it is the audit line's
+    // "before".
     const found = await this.prisma.transaction.findFirst({
       where: { id, ...relatedClientWhere(actor) },
-      select: { clientId: true, ticker: true, type: true, date: true, corporateActionId: true },
     });
     if (!found) throw new NotFoundException('Transaction not found');
 
@@ -377,6 +402,22 @@ export class TransactionsService {
     // table with.
     const updated = await this.prisma.transaction.findUnique({ where: { id } });
     if (!updated) throw new NotFoundException('Transaction not found');
+    const changed = Object.keys(data).filter(
+      (k) => JSON.stringify((found as any)[k]) !== JSON.stringify((updated as any)[k]),
+    );
+    await this.audit.record({
+      actor,
+      action: 'TRANSACTION_UPDATE',
+      entityType: 'Transaction',
+      entityId: id,
+      entityLabel: updated.ticker ?? updated.type,
+      clientId: updated.clientId,
+      before: found,
+      after: updated,
+      summary: changed.length
+        ? `Edited ${updated.type.toLowerCase()}${updated.ticker ? ` ${updated.ticker}` : ''}: ${changed.join(', ')}`
+        : `Saved ${updated.type.toLowerCase()}${updated.ticker ? ` ${updated.ticker}` : ''} with no change`,
+    });
     return serialize(updated);
   }
 
@@ -390,10 +431,7 @@ export class TransactionsService {
    */
   async remove(id: string, actor: Actor) {
     const where = { id, ...relatedClientWhere(actor) };
-    const found = await this.prisma.transaction.findFirst({
-      where,
-      select: { clientId: true, ticker: true, type: true, date: true, corporateActionId: true },
-    });
+    const found = await this.prisma.transaction.findFirst({ where });
     if (!found) throw new NotFoundException('Transaction not found');
     await assertLedgerWritesAllowed(this.prisma, [found]);
     const existing = { clientId: found.clientId, ticker: found.ticker };
@@ -402,6 +440,7 @@ export class TransactionsService {
       this.prisma.transaction.deleteMany({ where }),
     );
     if (count === 0) throw new NotFoundException('Transaction not found');
+    await this.auditDeletes([found], actor);
     return { success: true, id };
   }
 
@@ -422,10 +461,7 @@ export class TransactionsService {
     const unique = [...new Set(ids)];
     const where = { id: { in: unique }, ...relatedClientWhere(actor) };
 
-    const rows = await this.prisma.transaction.findMany({
-      where,
-      select: { clientId: true, ticker: true, type: true, date: true, corporateActionId: true },
-    });
+    const rows = await this.prisma.transaction.findMany({ where });
     // All or nothing here, unlike stale ids: a selection that sweeps up a
     // demerger's rows must not delete the rest and half-undo the scheme.
     await assertLedgerWritesAllowed(this.prisma, rows);
@@ -436,6 +472,7 @@ export class TransactionsService {
     );
 
     if (count === 0) throw new NotFoundException('No matching transactions found');
+    await this.auditDeletes(rows, actor);
 
     return { success: true, requested: unique.length, deleted: count };
   }

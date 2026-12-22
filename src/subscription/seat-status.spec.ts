@@ -19,7 +19,8 @@ describe('seat status', () => {
 
   it('locks only seat roles in a lapsed state', () => {
     expect(isSeatLocked('PORTFOLIO_MANAGER', S.EXPIRED)).toBe(true);
-    expect(isSeatLocked('RESEARCH_ANALYST', S.PAST_DUE)).toBe(true);
+    // An RM holds no seat of their own; the interceptor checks their principal's.
+    expect(isSeatLocked('RESEARCH_ANALYST', S.PAST_DUE)).toBe(false);
     expect(isSeatLocked('PORTFOLIO_MANAGER', S.CANCELLED)).toBe(true);
     expect(isSeatLocked('PORTFOLIO_MANAGER', S.TRIALING)).toBe(false);
     expect(isSeatLocked('PORTFOLIO_MANAGER', S.ACTIVE)).toBe(false);

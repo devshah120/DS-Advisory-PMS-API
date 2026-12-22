@@ -2,6 +2,7 @@ import { Body, Controller, Get, Param, Patch, Post, Req, Res, UseGuards } from '
 import { Response } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { Actor } from '../common/ownership-scope';
+import { RequirePermission } from '../common/auth/permissions';
 import { ReviewPackService } from './review-pack.service';
 import { ReviewPackPdfService } from './review-pack-pdf.service';
 import { ReviewSubjectKind } from './review-pack.types';
@@ -56,7 +57,9 @@ export class ReviewPackController {
     return this.reviewPack.editCommentary(id, req.user, body);
   }
 
+  /** Signing a pack off for the client is the Advisor's call, not the RM's. */
   @Post(':id/approve')
+  @RequirePermission('approvals')
   async approve(@Param('id') id: string, @Req() req: AuthedRequest) {
     return this.reviewPack.approve(id, req.user);
   }

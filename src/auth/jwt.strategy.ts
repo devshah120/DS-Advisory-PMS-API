@@ -2,10 +2,14 @@ import { Injectable } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { ConfigService } from '../config/config.service';
+import { PrismaService } from '../common/prisma/prisma.service';
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
-  constructor(configService: ConfigService) {
+  constructor(
+    configService: ConfigService,
+    private prisma: PrismaService,
+  ) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
@@ -21,7 +25,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
    * client-portal login unable to see its own mandate.
    */
   async validate(payload: any) {
-    return {
+    const base = {
       id: payload.sub,
       email: payload.email,
       role: payload.role,
@@ -36,5 +40,45 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       // common/ownership-scope.ts, which narrows client queries by it.
       markets: Array.isArray(payload.mkts) && payload.mkts.length ? payload.mkts : null,
     };
+    return { ...base, ...(await this.resolveScope(base)) };
+  }
+
+  /**
+   * The bounded client sets, read fresh on every request rather than carried in
+   * the token, so assigning or unassigning an RM, or moving a client between
+   * households, takes effect on the next click instead of at the next refresh.
+   * Only RM and client logins pay for the lookup; staff are scoped by ownerId
+   * and Super Admins by nothing.
+   */
+  private async resolveScope(user: { id: string; role: string; clientId: string | null }) {
+    if (user.role === 'RESEARCH_ANALYST') {
+      const row = await this.prisma.user.findUnique({
+        where: { id: user.id },
+        select: { principalId: true },
+      });
+      const principalId = row?.principalId ?? null;
+      if (!principalId) return { principalId: null, scopeClientIds: [] as string[] };
+      const clients = await this.prisma.client.findMany({
+        where: { ownerId: principalId, assignedUserIds: { has: user.id } },
+        select: { id: true },
+      });
+      return { principalId, scopeClientIds: clients.map((c) => c.id) };
+    }
+    if (user.role === 'VIEWER' && user.clientId) {
+      const own = await this.prisma.client.findUnique({
+        where: { id: user.clientId },
+        select: { id: true, familyId: true },
+      });
+      if (!own) return { scopeClientIds: [] as string[] };
+      if (!own.familyId) return { scopeClientIds: [own.id] };
+      const members = await this.prisma.client.findMany({
+        where: { familyId: own.familyId },
+        select: { id: true },
+      });
+      // Own mandate first, so anything that reads "the" client of a login
+      // (the Holdings default selection) still lands on the person's own book.
+      return { scopeClientIds: [own.id, ...members.map((m) => m.id).filter((id) => id !== own.id)] };
+    }
+    return {};
   }
 }

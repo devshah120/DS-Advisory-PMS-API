@@ -47,8 +47,15 @@ describe('ownership-scope', () => {
       expect(clientScope(deep)).toEqual({ ownerId: 'u_deep' });
     });
 
-    it('narrows a research analyst the same way', () => {
-      expect(clientScope(analyst)).toEqual({ ownerId: 'u_analyst' });
+    it('narrows an RM / Analyst to the principal clients assigned to them', () => {
+      expect(clientScope(analyst)).toEqual({
+        ownerId: '__no_principal__',
+        assignedUserIds: { has: 'u_analyst' },
+      });
+      expect(clientScope({ ...analyst, principalId: 'u_pm' })).toEqual({
+        ownerId: 'u_pm',
+        assignedUserIds: { has: 'u_analyst' },
+      });
     });
 
     it('pins a client login to its single mandate', () => {

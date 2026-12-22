@@ -83,4 +83,12 @@ export class CreateUserDto {
   @IsIn(['INDIA', 'US'], { each: true, message: 'Choose India, US, or both' })
   @IsOptional()
   markets?: Array<'INDIA' | 'US'>;
+
+  /**
+   * RM / Analyst only: the Advisor / Principal they work under. Required when
+   * the role is research_analyst, ignored otherwise.
+   */
+  @IsString()
+  @IsOptional()
+  principalId?: string | null;
 }

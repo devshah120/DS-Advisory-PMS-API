@@ -20,6 +20,7 @@ import { Role } from '@prisma/client';
 import { JwtAuthGuard } from '../../auth/jwt-auth.guard';
 import { Roles, RolesGuard } from '../../common/auth/roles.guard';
 import { Actor } from '../../common/ownership-scope';
+import { AuditService } from '../../audit/audit.service';
 import { AutoBookDto, IgnoreTradesDto, SaveConnectionDto, SetSymbolDto, TradeKeysDto } from './zerodha.dto';
 import { LoginError, ZerodhaService } from './zerodha.service';
 
@@ -33,7 +34,10 @@ const MAX_TRADEBOOK_BYTES = 5 * 1024 * 1024;
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.PORTFOLIO_MANAGER, Role.RESEARCH_ANALYST)
 export class ZerodhaController {
-  constructor(private zerodha: ZerodhaService) {}
+  constructor(
+    private zerodha: ZerodhaService,
+    private audit: AuditService,
+  ) {}
 
   @Get()
   overview(@Req() req: AuthedRequest) {
@@ -82,8 +86,12 @@ export class ZerodhaController {
   }
 
   @Post(':clientId/book')
-  book(@Param('clientId') clientId: string, @Body() dto: TradeKeysDto, @Req() req: AuthedRequest) {
-    return this.zerodha.book(clientId, dto.keys, req.user);
+  async book(@Param('clientId') clientId: string, @Body() dto: TradeKeysDto, @Req() req: AuthedRequest) {
+    const result = await this.zerodha.book(clientId, dto.keys, req.user);
+    // `detail` is the whole sync screen; the audit line keeps only the outcome.
+    const { detail: _detail, ...outcome } = (result ?? {}) as Record<string, unknown>;
+    await this.audit.recordImport(req.user, 'Zerodha trade booking', outcome, { clientId });
+    return result;
   }
 
   @Post(':clientId/ignore')

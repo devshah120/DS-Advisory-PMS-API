@@ -10,7 +10,7 @@ import {
 import { Reflector } from '@nestjs/core';
 import { Observable } from 'rxjs';
 import { PrismaService } from '../common/prisma/prisma.service';
-import { SEAT_ROLES, effectiveSeatStatus, isSeatLocked } from './seat-status';
+import { RIDES_PRINCIPAL_SEAT, SEAT_ROLES, effectiveSeatStatus, isSeatLocked } from './seat-status';
 
 const ALLOW_LAPSED_KEY = 'allow_lapsed_seat';
 
@@ -56,7 +56,9 @@ export class SeatLockInterceptor implements NestInterceptor {
     const user = context.switchToHttp().getRequest()?.user as
       | { id?: string; role?: string; impersonatorId?: string | null }
       | undefined;
-    if (!user?.id || !user.role || !SEAT_ROLES.has(user.role)) return next.handle();
+    if (!user?.id || !user.role) return next.handle();
+    const ridesPrincipal = RIDES_PRINCIPAL_SEAT.has(user.role);
+    if (!SEAT_ROLES.has(user.role) && !ridesPrincipal) return next.handle();
     // A Super Admin acting as the manager is still the admin, whose access no
     // seat governs: they may need to look at a lapsed manager's book.
     if (user.impersonatorId) return next.handle();
@@ -67,7 +69,13 @@ export class SeatLockInterceptor implements NestInterceptor {
     ]);
     if (allowed) return next.handle();
 
-    const seat = await this.seat(user.id, user.role);
+    // An RM is locked out exactly when their Advisor is; an RM with no
+    // principal has no clients to see anyway, so nothing is locked for them.
+    const principalId = ridesPrincipal ? (user as { principalId?: string | null }).principalId : null;
+    if (ridesPrincipal && !principalId) return next.handle();
+    const seat = ridesPrincipal
+      ? await this.seat(principalId as string, 'PORTFOLIO_MANAGER')
+      : await this.seat(user.id, user.role);
     if (seat.locked) {
       throw new HttpException(
         {

@@ -47,6 +47,9 @@ export function usTicker(raw: string): string {
  * anything else a book may carry under a ticker of its own making.
  */
 export function isUsEquityTicker(ticker: string): boolean {
+  // usTicker turns "TCS.NS" into "TCS-NS", which would otherwise pass as a
+  // share class (like BRK-B). No US class is NS or BO, so those are Indian.
+  if (/-(NS|BO)$/.test(ticker)) return false;
   return /^[A-Z][A-Z0-9]{0,5}(-[A-Z]{1,2})?$/.test(ticker);
 }
 

@@ -1,7 +1,14 @@
 import { Role, SubscriptionStatus } from '@prisma/client';
 
-/** The roles that hold a billable seat. Every other login is never locked. */
-export const SEAT_ROLES: ReadonlySet<string> = new Set([Role.PORTFOLIO_MANAGER, Role.RESEARCH_ANALYST]);
+/**
+ * The roles that hold a billable seat. An RM / Analyst holds none: they work
+ * under an Advisor's seat, and SeatLockInterceptor locks them when that seat
+ * lapses (see RIDES_PRINCIPAL_SEAT). Every other login is never locked.
+ */
+export const SEAT_ROLES: ReadonlySet<string> = new Set([Role.PORTFOLIO_MANAGER]);
+
+/** Roles whose access follows their principal's seat rather than one of their own. */
+export const RIDES_PRINCIPAL_SEAT: ReadonlySet<string> = new Set([Role.RESEARCH_ANALYST]);
 
 /** The states that close the app: no trial left, no paid period left, or switched off. */
 const LOCKED: ReadonlySet<SubscriptionStatus> = new Set([

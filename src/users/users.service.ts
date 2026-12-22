@@ -11,6 +11,7 @@ import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { SubscriptionService } from '../subscription/subscription.service';
 import { allowedBooks, storedBooks } from '../common/market-access';
+import { permissionsFor } from '../common/auth/permissions';
 import {
   ApiRole as UserRole,
   ASSIGNABLE_ROLES,
@@ -100,6 +101,7 @@ export class UsersService {
     role: Role;
     avatar: string | null;
     markets?: string[] | null;
+    principalId?: string | null;
     createdAt: Date;
     updatedAt: Date;
   }) {
@@ -110,6 +112,11 @@ export class UsersService {
       lastName: user.lastName,
       organization: user.organization,
       role: ROLE_TO_API[user.role],
+      roleLabel: ROLE_LABEL[user.role],
+      // What this login may do (common/auth/permissions.ts). The UI hides what
+      // is not listed; the API refuses it regardless.
+      permissions: permissionsFor(user.role),
+      principalId: user.principalId ?? null,
       avatar: user.avatar,
       // Books this login may open; the header's book switcher offers only these.
       markets: allowedBooks(user.markets),
@@ -288,9 +295,10 @@ export class UsersService {
     avatar: string | null;
     clientId: string | null;
     markets?: string[] | null;
+    principalId?: string | null;
     createdAt: Date;
     updatedAt: Date;
-  }) {
+  }, principals?: Map<string, string>) {
     return {
       id: user.id,
       email: user.email,
@@ -306,6 +314,9 @@ export class UsersService {
       // would desynchronise them from the Client record that owns them.
       isClientLogin: user.clientId !== null,
       markets: allowedBooks(user.markets),
+      // RM / Analyst only: who they work under.
+      principalId: user.principalId ?? null,
+      principalName: user.principalId ? principals?.get(user.principalId) ?? null : null,
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
     };
@@ -358,7 +369,8 @@ export class UsersService {
       where: {
         active: true,
         clientId: null,
-        role: { in: [Role.SUPER_ADMIN, Role.ADMIN, Role.PORTFOLIO_MANAGER, Role.RESEARCH_ANALYST] },
+        // An RM / Analyst works a principal's clients; they never own a book.
+        role: { in: [Role.SUPER_ADMIN, Role.ADMIN, Role.PORTFOLIO_MANAGER] },
       },
       select: {
         id: true,
@@ -386,7 +398,62 @@ export class UsersService {
     const users = await this.prisma.user.findMany({
       orderBy: { createdAt: 'desc' },
     });
-    return users.map((u) => this.toStaffUser(u));
+    const names = new Map(users.map((u) => [u.id, `${u.firstName} ${u.lastName}`.trim()]));
+    return users.map((u) => this.toStaffUser(u, names));
+  }
+
+  /**
+   * The RM / Analyst logins working under a principal: the options for a
+   * client's "Assigned RMs" field. An Advisor sees their own team; a Super
+   * Admin names the principal (the client's owner). Anyone else gets nothing.
+   */
+  async listTeam(actor: { id: string; role: string }, principalId?: string) {
+    const isAdmin = actor.role === Role.SUPER_ADMIN || actor.role === Role.ADMIN;
+    const target = isAdmin ? principalId : actor.role === Role.PORTFOLIO_MANAGER ? actor.id : undefined;
+    if (!target) return [];
+    const rms = await this.prisma.user.findMany({
+      where: { role: Role.RESEARCH_ANALYST, principalId: target, active: true },
+      select: { id: true, firstName: true, lastName: true, email: true },
+      orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }],
+    });
+    return rms.map((u) => ({ id: u.id, name: `${u.firstName} ${u.lastName}`.trim(), email: u.email }));
+  }
+
+  /** The principal an RM is put under must be an active Advisor (or legacy Admin). */
+  private async assertPrincipal(principalId: string | null | undefined): Promise<string> {
+    if (!principalId) {
+      throw new BadRequestException('Choose the Advisor / Principal this RM works under');
+    }
+    const p = await this.prisma.user.findUnique({
+      where: { id: principalId },
+      select: { role: true, active: true, clientId: true },
+    });
+    if (!p || p.clientId || !p.active || (p.role !== Role.PORTFOLIO_MANAGER && p.role !== Role.ADMIN)) {
+      throw new BadRequestException('The Advisor / Principal must be an active Advisor login');
+    }
+    return principalId;
+  }
+
+  /**
+   * Takes an RM off every client they are assigned to, optionally keeping the
+   * ones owned by `keepOwnerId` (their principal, when only that is staying).
+   * A loop, not updateMany: Prisma has no $pull for scalar lists on MongoDB,
+   * and an RM is assigned to tens of clients, not thousands.
+   */
+  private async unassignEverywhere(rmId: string, keepOwnerId?: string | null) {
+    const clients = await this.prisma.client.findMany({
+      where: {
+        assignedUserIds: { has: rmId },
+        ...(keepOwnerId ? { NOT: { ownerId: keepOwnerId } } : {}),
+      },
+      select: { id: true, assignedUserIds: true },
+    });
+    for (const c of clients) {
+      await this.prisma.client.update({
+        where: { id: c.id },
+        data: { assignedUserIds: { set: c.assignedUserIds.filter((id) => id !== rmId) } },
+      });
+    }
   }
 
   async createUser(dto: CreateUserDto) {
@@ -400,8 +467,12 @@ export class UsersService {
     //
     // Client-portal logins (VIEWER) are NOT created here — ClientsService
     // creates them alongside the mandate they belong to.
-    const role = Role.PORTFOLIO_MANAGER;
+    //
+    // The one exception is an RM / Analyst, who is created under a principal
+    // and holds no seat of their own (their access follows the principal's).
+    const role = dto.role === UserRole.RESEARCH_ANALYST ? Role.RESEARCH_ANALYST : Role.PORTFOLIO_MANAGER;
     this.assertAssignable(role);
+    const principalId = role === Role.RESEARCH_ANALYST ? await this.assertPrincipal(dto.principalId) : null;
 
     const taken = await this.prisma.user.findUnique({
       where: { email: dto.email },
@@ -417,7 +488,8 @@ export class UsersService {
     //
     // Null means trials are switched off (trialDays = 0), in which case the
     // seat opens as EXPIRED and must be paid for before it will let anyone in.
-    const trialEndsAt = await this.subscriptions.trialEndsAtForNewManager();
+    const trialEndsAt =
+      role === Role.PORTFOLIO_MANAGER ? await this.subscriptions.trialEndsAtForNewManager() : null;
 
     const user = await this.prisma.user.create({
       data: {
@@ -429,14 +501,15 @@ export class UsersService {
         organization: dto.organization || null,
         active: dto.active ?? true,
         markets: storedBooks(dto.markets),
-        subscriptionStatus: trialEndsAt
-          ? SubscriptionStatus.TRIALING
-          : SubscriptionStatus.EXPIRED,
-        trialEndsAt,
+        principalId,
+        ...(role === Role.PORTFOLIO_MANAGER && {
+          subscriptionStatus: trialEndsAt ? SubscriptionStatus.TRIALING : SubscriptionStatus.EXPIRED,
+          trialEndsAt,
+        }),
       },
     });
 
-    return this.toStaffUser(user);
+    return this.toStaffUser(user, await this.principalNames([user.principalId]));
   }
 
   async updateUser(actorId: string, targetId: string, dto: AdminUpdateUserDto) {
@@ -454,8 +527,27 @@ export class UsersService {
       );
     }
 
+    const nextRole = dto.role !== undefined ? ROLE_TO_DB[dto.role] : target.role;
+    // The principal only means something for an RM; becoming anything else
+    // clears it. Becoming (or staying) an RM needs a valid one.
+    let nextPrincipal: string | null | undefined;
+    if (nextRole === Role.RESEARCH_ANALYST) {
+      if (dto.principalId !== undefined || target.role !== Role.RESEARCH_ANALYST || !target.principalId) {
+        nextPrincipal = await this.assertPrincipal(dto.principalId ?? target.principalId);
+      }
+    } else if (target.principalId) {
+      nextPrincipal = null;
+    }
+    if (target.role === Role.PORTFOLIO_MANAGER && nextRole !== Role.PORTFOLIO_MANAGER) {
+      const rms = await this.prisma.user.count({ where: { principalId: targetId } });
+      if (rms > 0) {
+        throw new BadRequestException(
+          `${target.firstName} ${target.lastName} is the Advisor / Principal of ${rms} RM${rms === 1 ? '' : 's'}. Move them to another Advisor first.`,
+        );
+      }
+    }
+
     if (dto.role !== undefined) {
-      const nextRole = ROLE_TO_DB[dto.role];
       this.assertAssignable(nextRole);
 
       // Reassigning an existing Super Admin means demotion — the new role can
@@ -497,6 +589,11 @@ export class UsersService {
         // Applies at the user's next token refresh (the books ride in the
         // access token like the role), without signing them out.
         ...(dto.markets !== undefined && { markets: storedBooks(dto.markets) }),
+        ...(nextPrincipal !== undefined && { principalId: nextPrincipal }),
+        // An RM promoted to Advisor gets a seat of their own, starting its trial now.
+        ...(nextRole === Role.PORTFOLIO_MANAGER &&
+          target.role !== Role.PORTFOLIO_MANAGER &&
+          !target.subscriptionStatus && await this.freshSeat()),
         ...(dto.password !== undefined && {
           password: await bcrypt.hash(dto.password, BCRYPT_ROUNDS),
         }),
@@ -510,7 +607,14 @@ export class UsersService {
       await this.prisma.session.deleteMany({ where: { userId: targetId } });
     }
 
-    return this.toStaffUser(updated);
+    // Assignments only mean anything under the current principal. Leaving the
+    // RM role, or moving principal, drops the ones that no longer apply, so a
+    // later move back does not silently resurrect old access.
+    if (target.role === Role.RESEARCH_ANALYST && (nextRole !== Role.RESEARCH_ANALYST || nextPrincipal !== undefined)) {
+      await this.unassignEverywhere(targetId, nextRole === Role.RESEARCH_ANALYST ? updated.principalId : null);
+    }
+
+    return this.toStaffUser(updated, await this.principalNames([updated.principalId]));
   }
 
   async deleteUser(actorId: string, targetId: string) {
@@ -551,6 +655,14 @@ export class UsersService {
       );
     }
 
+    const rms = await this.prisma.user.count({ where: { principalId: targetId } });
+    if (rms > 0) {
+      throw new BadRequestException(
+        `${target.firstName} ${target.lastName} is the Advisor / Principal of ${rms} ` +
+          `RM${rms === 1 ? '' : 's'}. Move them to another Advisor first.`
+      );
+    }
+
     const ownedFamilies = await this.prisma.family.count({
       where: { ownerId: targetId },
     });
@@ -566,8 +678,28 @@ export class UsersService {
     await this.prisma.watchlist.deleteMany({ where: { ownerId: targetId } });
     await this.prisma.watchlistFolder.deleteMany({ where: { ownerId: targetId } });
 
+    if (target.role === Role.RESEARCH_ANALYST) await this.unassignEverywhere(targetId);
+
     await this.prisma.user.delete({ where: { id: targetId } });
 
     return { message: 'User deleted.' };
+  }
+
+  private async principalNames(ids: Array<string | null | undefined>): Promise<Map<string, string>> {
+    const wanted = ids.filter((x): x is string => !!x);
+    if (!wanted.length) return new Map();
+    const rows = await this.prisma.user.findMany({
+      where: { id: { in: wanted } },
+      select: { id: true, firstName: true, lastName: true },
+    });
+    return new Map(rows.map((u) => [u.id, `${u.firstName} ${u.lastName}`.trim()]));
+  }
+
+  private async freshSeat() {
+    const trialEndsAt = await this.subscriptions.trialEndsAtForNewManager();
+    return {
+      subscriptionStatus: trialEndsAt ? SubscriptionStatus.TRIALING : SubscriptionStatus.EXPIRED,
+      trialEndsAt,
+    };
   }
 }

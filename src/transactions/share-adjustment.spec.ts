@@ -47,7 +47,7 @@ describe('TransactionsService.createShareAdjustment', () => {
         }),
       },
     };
-    const service = new TransactionsService(prisma as unknown as PrismaService);
+    const service = new TransactionsService(prisma as unknown as PrismaService, { record: async (): Promise<void> => undefined } as any);
     return { service, prisma, current: () => holding };
   }
 

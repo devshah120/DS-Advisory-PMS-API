@@ -48,6 +48,18 @@ export interface Actor {
    * claim). Null or absent means every book.
    */
   markets?: string[] | null;
+  /**
+   * RM / Analyst logins only: the Advisor / Principal they work under
+   * (User.principalId). Absent or null scopes an RM to nothing.
+   */
+  principalId?: string | null;
+  /**
+   * The exact client ids this login may see, resolved once per request by
+   * JwtStrategy: an RM's assigned clients, or a client login's household
+   * (every mandate in its Family, else just its own). Null/absent for staff
+   * scoped by ownerId, whose set is unbounded and is never materialised.
+   */
+  scopeClientIds?: string[] | null;
 }
 
 /**
@@ -59,7 +71,13 @@ export interface Actor {
 export type ClientScope =
   | typeof FIRM_WIDE
   | { ownerId: string; AND?: Array<{ market: { in: string[] } }> }
-  | { id: string };
+  | {
+      ownerId: string;
+      assignedUserIds: { has: string };
+      AND?: Array<{ market: { in: string[] } }>;
+    }
+  | { id: string }
+  | { id: { in: string[] } };
 
 /**
  * The unscoped marker — "every client in the firm".
@@ -102,10 +120,29 @@ export function clientScope(actor: Actor): ClientScope {
   if (isFirmWide(actor)) return FIRM_WIDE;
 
   if (String(actor.role) === Role.VIEWER) {
-    return { id: actor.clientId ?? '__no_client__' };
+    // Client Read-Only: their own household. JwtStrategy resolves the Family's
+    // mandates; a client in no household (or a token resolved without the
+    // lookup) falls back to the single mandate the login is pinned to.
+    const household = viewerClientIds(actor);
+    return household.length > 1
+      ? { id: { in: household } }
+      : { id: household[0] ?? '__no_client__' };
   }
 
-  // PORTFOLIO_MANAGER and RESEARCH_ANALYST both see exactly their own book,
+  if (String(actor.role) === Role.RESEARCH_ANALYST) {
+    // RM / Analyst: only the principal's clients that name this RM. Both halves
+    // are required, so a stale assignment left behind on a client that moved
+    // to another manager grants nothing. No principal matches nothing.
+    const scope = {
+      ownerId: actor.principalId ?? '__no_principal__',
+      assignedUserIds: { has: actor.id },
+    };
+    return actor.markets?.length
+      ? { ...scope, AND: [{ market: { in: actor.markets } }] }
+      : scope;
+  }
+
+  // PORTFOLIO_MANAGER (Advisor / Principal) sees exactly their own book,
   // narrowed to the books (India, US) their login is allowed. A client assigned
   // to them in another book stays out of every list until the login allows it.
   // Ownership is still the boundary; this only narrows it further. Under AND,
@@ -181,14 +218,56 @@ export function ownerForCreate(
  */
 export function canAccessClient(
   actor: Actor,
-  client: { id: string; ownerId?: string | null; market?: string | null } | null | undefined,
+  client:
+    | { id: string; ownerId?: string | null; market?: string | null; assignedUserIds?: string[] | null }
+    | null
+    | undefined,
 ): boolean {
   if (!client) return false;
   if (isFirmWide(actor)) return true;
-  if (String(actor.role) === Role.VIEWER) return client.id === actor.clientId;
+  if (String(actor.role) === Role.VIEWER) return viewerClientIds(actor).includes(client.id);
+  if (String(actor.role) === Role.RESEARCH_ANALYST) {
+    if (!actor.principalId) return false;
+    if (client.ownerId != null && client.ownerId !== actor.principalId) return false;
+    if (actor.markets?.length && client.market && !actor.markets.includes(client.market)) return false;
+    // Callers select only { id, ownerId }, so the per-request resolved list is
+    // the normal path; a row that did select its assignees is checked directly.
+    if (Array.isArray(client.assignedUserIds)) return client.assignedUserIds.includes(actor.id);
+    return !!actor.scopeClientIds?.includes(client.id);
+  }
   // Checked only when the caller selected the market: not every lookup does.
   if (actor.markets?.length && client.market && !actor.markets.includes(client.market)) return false;
   return !!client.ownerId && client.ownerId === actor.id;
+}
+
+/**
+ * A client login's household: the resolved set when JwtStrategy supplied one,
+ * else just the mandate in the token. Never empty for a pinned login.
+ */
+function viewerClientIds(actor: Actor): string[] {
+  const ids = actor.scopeClientIds?.filter(Boolean) ?? [];
+  if (ids.length) return ids;
+  return actor.clientId ? [actor.clientId] : [];
+}
+
+/**
+ * The owner and assignees to stamp on a client this actor is creating.
+ *
+ * Same as ownerForCreate for everyone but an RM, whose new mandate belongs to
+ * their principal (an RM is not a book of business) and is assigned to the RM
+ * so it does not vanish from their own list the moment it is saved.
+ */
+export function clientOwnershipForCreate(
+  actor: Actor,
+  requestedOwnerId?: string | null,
+): { ownerId: string | null; assignedUserIds: string[] } {
+  if (String(actor.role) === Role.RESEARCH_ANALYST) {
+    if (!actor.principalId) {
+      throw new ForbiddenException('This RM login has no Advisor / Principal yet. Ask a Super Admin to set one.');
+    }
+    return { ownerId: actor.principalId, assignedUserIds: [actor.id] };
+  }
+  return { ownerId: ownerForCreate(actor, requestedOwnerId), assignedUserIds: [] };
 }
 
 /**

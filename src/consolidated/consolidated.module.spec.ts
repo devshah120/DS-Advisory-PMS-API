@@ -5,6 +5,7 @@ import { FxModule } from '../fx/fx.module';
 import { FxSpotService } from '../fx/fx-spot.service';
 import { FxScheduler } from '../fx/fx.scheduler';
 import { PrismaService } from '../common/prisma/prisma.service';
+import { AuditModule } from '../audit/audit.module';
 
 /**
  * The Global view reads through four other modules (dashboard, holdings,
@@ -14,7 +15,7 @@ import { PrismaService } from '../common/prisma/prisma.service';
  */
 describe('ConsolidatedModule wiring', () => {
   it('resolves every provider', async () => {
-    const moduleRef = await Test.createTestingModule({ imports: [ConsolidatedModule, FxModule] })
+    const moduleRef = await Test.createTestingModule({ imports: [ConsolidatedModule, FxModule, AuditModule] })
       .overrideProvider(PrismaService)
       .useValue({})
       .compile();

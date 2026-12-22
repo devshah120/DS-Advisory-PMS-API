@@ -20,6 +20,7 @@ import { CreateClientDto } from './dto/create-client.dto';
 import { UpdateClientDto } from './dto/update-client.dto';
 import { parseMarket } from '../common/market-scope';
 import { Actor } from '../common/ownership-scope';
+import { RequirePermission } from '../common/auth/permissions';
 
 /**
  * The authenticated caller, as JwtAuthGuard/JwtStrategy leaves it on the
@@ -87,7 +88,9 @@ export class ClientsController {
     return this.clientsService.update(id, updateClientDto, req.user);
   }
 
+  /** Permanent (hard cascade). Advisor / Principal and Super Admin only. */
   @Delete(':id')
+  @RequirePermission('clients.delete')
   remove(@Param('id') id: string, @Req() req: AuthedRequest) {
     return this.clientsService.remove(id, req.user);
   }

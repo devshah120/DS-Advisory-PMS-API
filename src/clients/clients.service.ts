@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -33,8 +34,10 @@ import {
   assertFirmWide,
   clientWhere,
   isFirmWide,
-  ownerForCreate,
+  clientOwnershipForCreate,
 } from '../common/ownership-scope';
+import { can } from '../common/auth/permissions';
+import { AuditService } from '../audit/audit.service';
 
 // Prisma persists SCREAMING_CASE enums; the HTTP contract uses lowercase.
 const toDb = <T extends string>(v: T | undefined) =>
@@ -159,13 +162,20 @@ export class ClientsService {
     private prisma: PrismaService,
     private market: MarketService,
     private prices: HistoricalPriceService,
+    private audit: AuditService,
   ) {}
 
   async create(dto: CreateClientDto, actor: Actor) {
     // Who this mandate will belong to. A manager always owns what they create;
     // only a Super Admin may name someone else (the form's "Assigned Manager").
-    const ownerId = ownerForCreate(actor, dto.ownerId);
+    // An RM's new mandate belongs to their principal and is assigned to them.
+    const ownership = clientOwnershipForCreate(actor, dto.ownerId);
+    const ownerId = ownership.ownerId;
     await this.assertOwnerIsManager(ownerId);
+    const assignedUserIds =
+      dto.assignedUserIds !== undefined && can(actor.role, 'clients.assign')
+        ? await this.validAssignees(ownerId, dto.assignedUserIds)
+        : ownership.assignedUserIds;
 
     // Scoped: the broker+account uniqueness check must not report a conflict
     // against a mandate the caller cannot see. Doing so would leak that another
@@ -194,7 +204,7 @@ export class ClientsService {
     // already resolved through ownerForCreate above, and letting the raw payload
     // field survive into the spread would let a manager POST someone else's
     // ownerId and file a mandate into their book.
-    const { password, ownerId: _ignoredOwnerId, ...clientData } = dto;
+    const { password, ownerId: _ignoredOwnerId, assignedUserIds: _ignoredAssignees, ...clientData } = dto;
     if (!dto.email) {
       throw new BadRequestException({
         message: 'Please correct the highlighted fields.',
@@ -232,6 +242,7 @@ export class ClientsService {
           benchmark: benchmark.code,
           benchmarkId: benchmark.id,
           ownerId,
+          assignedUserIds,
           market,
           currency: dto.currency ?? currencyForMarket(market),
           riskProfile: toDb(dto.riskProfile),
@@ -303,7 +314,8 @@ export class ClientsService {
       select: { id: true, role: true, active: true, clientId: true },
     });
 
-    if (!owner || owner.clientId || owner.role === 'VIEWER') {
+    // An RM / Analyst works a principal's book; they never own one.
+    if (!owner || owner.clientId || owner.role === 'VIEWER' || owner.role === 'RESEARCH_ANALYST') {
       throw new BadRequestException({
         message: 'Please correct the highlighted fields.',
         errors: { ownerId: 'Select a staff member who can hold a book of business' },
@@ -315,6 +327,33 @@ export class ClientsService {
         errors: { ownerId: 'That account is deactivated' },
       });
     }
+  }
+
+  /**
+   * The assignee list, validated: every id must be an active RM / Analyst
+   * whose principal is the client's owner. An unassigned client (no owner)
+   * can have no RMs, since an RM only ever sees their principal's clients.
+   */
+  private async validAssignees(ownerId: string | null, ids: string[]): Promise<string[]> {
+    const wanted = [...new Set(ids.filter(Boolean))];
+    if (!wanted.length) return [];
+    if (!ownerId) {
+      throw new BadRequestException({
+        message: 'Please correct the highlighted fields.',
+        errors: { assignedUserIds: 'Assign the client to an Advisor before assigning RMs' },
+      });
+    }
+    const rms = await this.prisma.user.findMany({
+      where: { id: { in: wanted }, role: 'RESEARCH_ANALYST', principalId: ownerId, active: true },
+      select: { id: true },
+    });
+    if (rms.length !== wanted.length) {
+      throw new BadRequestException({
+        message: 'Please correct the highlighted fields.',
+        errors: { assignedUserIds: "Every assigned RM must be an active RM on this Advisor's team" },
+      });
+    }
+    return wanted;
   }
 
   /**
@@ -508,10 +547,33 @@ export class ClientsService {
     // manager who could set this could push a client out of their own book (or,
     // worse, pull one in) and quietly move the data this whole boundary exists
     // to separate.
-    if (dto.ownerId !== undefined && dto.ownerId !== current.ownerId) {
+    const ownerChanges = dto.ownerId !== undefined && dto.ownerId !== current.ownerId;
+    if (ownerChanges) {
       assertFirmWide(actor, 'reassign a client to another manager');
       await this.assertOwnerIsManager(dto.ownerId ?? null);
       await this.assertOwnerRunsBook(dto.ownerId ?? null, current.market as Market);
+    }
+    const nextOwner = ownerChanges ? dto.ownerId ?? null : current.ownerId ?? null;
+
+    // Who works this client. Only an Advisor or Super Admin may change it; an
+    // RM resaving the form sends the list back unchanged, which is allowed.
+    let nextAssignees: string[] | undefined;
+    const currentAssignees: string[] = (current as { assignedUserIds?: string[] }).assignedUserIds ?? [];
+    if (dto.assignedUserIds !== undefined) {
+      const same =
+        dto.assignedUserIds.length === currentAssignees.length &&
+        dto.assignedUserIds.every((id) => currentAssignees.includes(id));
+      if (!same) {
+        if (!can(actor.role, 'clients.assign')) {
+          throw new ForbiddenException('Only an Advisor / Principal can assign RMs to a client.');
+        }
+        nextAssignees = await this.validAssignees(nextOwner, dto.assignedUserIds);
+      }
+    }
+    // A client moving to another Advisor keeps none of the old team: an RM
+    // only ever works their own principal's clients.
+    if (ownerChanges && nextAssignees === undefined && currentAssignees.length) {
+      nextAssignees = [];
     }
 
     // Validated against the mandate's own book (which an edit cannot change),
@@ -533,7 +595,7 @@ export class ClientsService {
     // `ownerId` is split out and re-applied below only when the actor passed the
     // Super-Admin check above; letting the spread carry it would reintroduce the
     // reassignment path that check exists to close.
-    const { password, ownerId: requestedOwnerId, ...clientData } = dto;
+    const { password, ownerId: requestedOwnerId, assignedUserIds: _assignees, ...clientData } = dto;
     if (password) {
       const login = await this.prisma.user.findFirst({
         where: { clientId: id },
@@ -597,6 +659,7 @@ export class ClientsService {
         ...(isFirmWide(actor) && requestedOwnerId !== undefined
           ? { ownerId: requestedOwnerId }
           : {}),
+        ...(nextAssignees !== undefined ? { assignedUserIds: { set: nextAssignees } } : {}),
         riskProfile: toDb(dto.riskProfile),
         status: toDb(dto.status),
         // Retired: always transactional. Saving any client normalizes a
@@ -611,8 +674,31 @@ export class ClientsService {
   async remove(id: string, actor: Actor) {
     // Ownership gate — NotFound for a mandate that is not this actor's, so a
     // manager cannot delete (or probe for) another manager's client.
-    await this.findOne(id, actor);
+    //
+    // Only an Advisor or Super Admin gets here (clients.delete on the route).
+    // The delete is a hard cascade with no backup, so the audit line keeps a
+    // summary of what went: enough to know what to rebuild from broker data.
+    const client = await this.findOne(id, actor);
     await this.prisma.client.delete({ where: { id } });
+    await this.audit.record({
+      actor,
+      action: 'CLIENT_DELETE',
+      entityType: 'Client',
+      entityId: id,
+      entityLabel: client.name,
+      clientId: id,
+      summary: `Deleted client ${client.name} with ${client.holdings.length} holdings and ${client.transactions.length} transactions`,
+      before: {
+        name: client.name,
+        broker: client.broker,
+        accountNumber: client.accountNumber,
+        market: client.market,
+        ownerId: client.ownerId,
+        familyId: client.familyId,
+        holdings: client.holdings.map((h: any) => ({ ticker: h.ticker, quantity: h.quantity, averageCost: h.averageCost })),
+        transactionCount: client.transactions.length,
+      },
+    });
     return { success: true, id };
   }
 

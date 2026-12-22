@@ -35,9 +35,9 @@ export const ROLE_TO_DB: Record<ApiRole, Role> = {
 export const ROLE_LABEL: Record<Role, string> = {
   SUPER_ADMIN: 'Super Admin',
   ADMIN: 'Admin',
-  PORTFOLIO_MANAGER: 'Portfolio Manager',
-  RESEARCH_ANALYST: 'Research Analyst',
-  VIEWER: 'Viewer',
+  PORTFOLIO_MANAGER: 'Advisor / Principal',
+  RESEARCH_ANALYST: 'RM / Analyst',
+  VIEWER: 'Client (Read-Only)',
 };
 
 /**

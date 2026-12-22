@@ -7,6 +7,7 @@ import { UpdateSettingsDto } from './dto/update-settings.dto';
 import { forgetSeat } from './seat-lock.interceptor';
 import {
   SEAT_ROLES,
+  RIDES_PRINCIPAL_SEAT,
   SeatDates,
   effectiveSeatStatus,
   isSeatLocked,
@@ -166,7 +167,7 @@ export class SubscriptionService {
    */
   async listSubscribers() {
     const users = await this.prisma.user.findMany({
-      where: { role: { in: [Role.PORTFOLIO_MANAGER, Role.RESEARCH_ANALYST] } },
+      where: { role: Role.PORTFOLIO_MANAGER },
       select: {
         id: true,
         firstName: true,
@@ -216,6 +217,24 @@ export class SubscriptionService {
    * screen shows. Open to a lapsed seat, which is the point of it.
    */
   async mySeat(userId: string, role: string) {
+    // An RM sees their Advisor's seat: locked when it is, never payable by them.
+    if (RIDES_PRINCIPAL_SEAT.has(role)) {
+      const me = await this.prisma.user.findUnique({ where: { id: userId }, select: { principalId: true } });
+      if (me?.principalId) {
+        const seat = await this.seatView(me.principalId, Role.PORTFOLIO_MANAGER);
+        return {
+          ...seat,
+          hasSeat: false,
+          renewalRequestedAt: null as Date | null,
+          heldByPrincipal: true,
+          checkout: { ...seat.checkout, enabled: false },
+        };
+      }
+    }
+    return this.seatView(userId, role);
+  }
+
+  private async seatView(userId: string, role: string) {
     const [user, plan] = await Promise.all([
       this.prisma.user.findUnique({
         where: { id: userId },

@@ -15,7 +15,7 @@ describe('TransactionsService.findLots', () => {
   function build(rows: any[] = []) {
     const findMany = jest.fn().mockResolvedValue(rows);
     const prisma = { transaction: { findMany } } as unknown as PrismaService;
-    return { service: new TransactionsService(prisma), findMany };
+    return { service: new TransactionsService(prisma, { record: async (): Promise<void> => undefined } as any), findMany };
   }
 
   it('asks for only the trades that move the position', async () => {
@@ -112,7 +112,7 @@ describe('TransactionsService.update', () => {
       // No booked demergers, so the demerger lock passes every write.
       corporateAction: { findMany: jest.fn().mockResolvedValue([]) },
     } as unknown as PrismaService;
-    return { service: new TransactionsService(prisma), updateMany, findUnique, findFirst };
+    return { service: new TransactionsService(prisma, { record: async (): Promise<void> => undefined } as any), updateMany, findUnique, findFirst };
   }
 
   it('writes only the keys the caller sent', async () => {
@@ -233,7 +233,7 @@ describe('TransactionsService — Holding sync', () => {
         update: holdingUpdate,
       },
     } as unknown as PrismaService;
-    return { service: new TransactionsService(prisma), holdingUpdate };
+    return { service: new TransactionsService(prisma, { record: async (): Promise<void> => undefined } as any), holdingUpdate };
   }
 
   const buy = (id: string, quantity: number, amount: number, date: string): Row => ({

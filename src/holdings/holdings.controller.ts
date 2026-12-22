@@ -29,6 +29,7 @@ import { CommitContractNoteDto } from './dto/commit-contract-note.dto';
 import { parseMarket } from '../common/market-scope';
 import { parseAsOfDate } from '../portfolio-reconstruction/holdings-as-of';
 import { Actor } from '../common/ownership-scope';
+import { AuditService } from '../audit/audit.service';
 
 type AuthedRequest = { user: Actor };
 
@@ -52,6 +53,7 @@ export class HoldingsController {
     private classification: ClassificationService,
     private sectorClassifier: SectorClassifierService,
     private contractNotes: ContractNoteService,
+    private audit: AuditService,
   ) {}
 
   @Post()
@@ -78,12 +80,15 @@ export class HoldingsController {
   @UseInterceptors(
     FileInterceptor('file', { limits: { fileSize: MAX_IMPORT_BYTES } }),
   )
-  importHoldings(@Req() req: AuthedRequest, @UploadedFile() file?: UploadedExcel) {
+  async importHoldings(@Req() req: AuthedRequest, @UploadedFile() file?: UploadedExcel) {
     if (!file) throw new BadRequestException('No file uploaded (expected field "file")');
     // The actor scopes the name→client index the parser resolves rows against,
     // so a blotter naming someone else's client fails that row rather than
     // writing into their book.
-    return this.holdingsService.bulkImport(file.buffer, req.user);
+    const result = await this.holdingsService.bulkImport(file.buffer, req.user);
+    // No clientId: one blotter can name many clients; each row's outcome is kept.
+    await this.audit.recordImport(req.user, 'Transaction blotter import', result, { fileName: file.originalname });
+    return result;
   }
 
   /**
@@ -106,8 +111,10 @@ export class HoldingsController {
 
   /** Books the reviewed contract-note trades. Already-imported trades are skipped. */
   @Post('import/contract-note')
-  commitContractNote(@Body() dto: CommitContractNoteDto, @Req() req: AuthedRequest) {
-    return this.contractNotes.commit(dto, req.user);
+  async commitContractNote(@Body() dto: CommitContractNoteDto, @Req() req: AuthedRequest) {
+    const result = await this.contractNotes.commit(dto, req.user);
+    await this.audit.recordImport(req.user, 'Contract note import', result, { clientId: dto.clientId });
+    return result;
   }
 
   @Get()
