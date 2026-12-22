@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
-import { ASSET_CATEGORIES, INSTRUMENT_TYPES, PricingMode, fixedPriceOf } from '../common/security-master';
+import { ASSET_CATEGORIES, INSTRUMENT_TYPES, PAR_PRICE, PricingMode, fixedPriceOf, isParOnly } from '../common/security-master';
 
 /** A security whose price a person fixed in the Edit Security dialog. */
 export interface PriceOverride {
@@ -47,7 +47,25 @@ export class MasterOverrideStore {
   constructor(private prisma: PrismaService) {}
 
   async price(symbol: string): Promise<PriceOverride | null> {
-    return (await this.snapshot()).prices.get(symbol.trim().toUpperCase()) ?? null;
+    const key = symbol.trim().toUpperCase();
+    const found = (await this.snapshot()).prices.get(key);
+    if (found) return found;
+    // A CUSIP is valued at par even before anyone has opened it in the Edit
+    // Security dialog (see isParOnly): the market is never asked.
+    if (isParOnly(key)) {
+      return {
+        symbol: key,
+        mode: 'PAR_FIXED',
+        price: PAR_PRICE,
+        company: key,
+        sector: 'Unclassified',
+        industry: 'Unclassified',
+        country: 'United States',
+        exchange: 'Unknown',
+        currency: 'USD',
+      };
+    }
+    return null;
   }
 
   async instrumentTypes(): Promise<Map<string, string>> {
@@ -106,7 +124,7 @@ export class MasterOverrideStore {
         if (price == null) continue;
         prices.set(key, {
           symbol: r.symbol,
-          mode: r.pricingMode as PriceOverride['mode'],
+          mode: isParOnly(r.symbol) ? 'PAR_FIXED' : (r.pricingMode as PriceOverride['mode']),
           price,
           company: r.company,
           sector: r.sector,

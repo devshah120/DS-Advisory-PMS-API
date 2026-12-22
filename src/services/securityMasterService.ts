@@ -13,9 +13,11 @@ import {
   INSTRUMENT_TYPES,
   PRICING_MODES,
   PricingMode,
+  effectivePricingMode,
   fixedPriceOf,
   identifierKind,
   isMissingName,
+  isParOnly,
   isPricingMode,
 } from '../common/security-master';
 import { derive } from '../holdings/ledger-replay';
@@ -53,6 +55,8 @@ export interface SecurityView {
   pricingMode: PricingMode;
   manualPrice: number | null;
   manualPriceSetAt: Date | null;
+  /** A CUSIP: always valued at par, so the dialog offers no other pricing (see isParOnly). */
+  parOnly: boolean;
   isManualOverride: boolean;
   figi: string | null;
   figiMarketSector: string | null;
@@ -154,6 +158,9 @@ export class SecurityMasterService {
     if (!sector) throw new BadRequestException('Choose a sector, or type a custom one (40 characters at most)');
 
     if (!isPricingMode(dto.pricingMode)) throw new BadRequestException('Unknown pricing mode');
+    if (isParOnly(ticker) && dto.pricingMode !== 'PAR_FIXED') {
+      throw new BadRequestException('A security held under its CUSIP is always valued at par (1.00), never at a market or manual price');
+    }
     const pricingMode = dto.pricingMode;
     const manualPrice = pricingMode === 'MANUAL_PRICE' ? Number(dto.manualPrice) : null;
     if (pricingMode === 'MANUAL_PRICE' && (!Number.isFinite(manualPrice) || (manualPrice as number) < 0)) {
@@ -206,7 +213,7 @@ export class SecurityMasterService {
       where: { ticker, client: clientWhere(actor) },
       select: { id: true, quantity: true, averageCost: true },
     });
-    const price = fixedPriceOf({ pricingMode, manualPrice });
+    const price = fixedPriceOf({ symbol: ticker, pricingMode, manualPrice });
     for (const row of rows) {
       await this.prisma.holding.update({
         where: { id: row.id },
@@ -290,7 +297,7 @@ export class SecurityMasterService {
         sector: p.sector,
         industry: p.industry,
         isManualOverride: !!p.isManualOverride,
-        pricingMode: isPricingMode(p.pricingMode) ? p.pricingMode : 'LIVE_MARKET',
+        pricingMode: effectivePricingMode(p.symbol, p.pricingMode),
         instrumentType: p.instrumentType ?? null,
         assetCategory: p.assetCategory ?? null,
       });
@@ -610,9 +617,10 @@ export class SecurityMasterService {
       sector: profile?.sector ?? holding.sector,
       industry: profile?.industry ?? holding.industry,
       instrumentType: profile?.instrumentType ?? null,
-      pricingMode: isPricingMode(profile?.pricingMode) ? (profile!.pricingMode as PricingMode) : 'LIVE_MARKET',
+      pricingMode: effectivePricingMode(ticker, profile?.pricingMode),
       manualPrice: profile?.manualPrice ?? null,
       manualPriceSetAt: profile?.manualPriceSetAt ?? null,
+      parOnly: isParOnly(ticker),
       isManualOverride: !!profile?.isManualOverride,
       figi: profile?.figi ?? null,
       figiMarketSector: profile?.figiMarketSector ?? null,

@@ -140,11 +140,19 @@ describe('MarketService.lookup with a fixed price', () => {
   };
 
   it('answers a MANUAL_PRICE of 0 without asking Yahoo', async () => {
-    const svc = new MarketService(undefined, storeWith([{ ...base, symbol: '247918105', pricingMode: 'MANUAL_PRICE', manualPrice: 0 }]));
+    const svc = new MarketService(undefined, storeWith([{ ...base, symbol: 'DPTCQ', pricingMode: 'MANUAL_PRICE', manualPrice: 0 }]));
     const yahoo = jest.spyOn(svc as any, 'fromYahoo');
-    const r = await svc.lookup('247918105', 'US');
+    const r = await svc.lookup('DPTCQ', 'US');
     expect(r.currentPrice).toBe(0);
     expect(r.source).toBe('manual');
+    expect(yahoo).not.toHaveBeenCalled();
+  });
+
+  it('values a CUSIP at par, never at a stored manual price or a quote', async () => {
+    const svc = new MarketService(undefined, storeWith([{ ...base, symbol: '247918105', pricingMode: 'MANUAL_PRICE', manualPrice: 0 }]));
+    const yahoo = jest.spyOn(svc as any, 'fromYahoo');
+    expect((await svc.lookup('247918105', 'US')).currentPrice).toBe(1);
+    expect((await svc.lookup('02315M107', 'US')).currentPrice).toBe(1);
     expect(yahoo).not.toHaveBeenCalled();
   });
 
@@ -196,6 +204,6 @@ describe('MarketService.lookup when Yahoo refuses', () => {
     const svc = new MarketService(undefined, emptyStore());
     withReplies(svc, () => ({ status: 404, data: null }));
     jest.spyOn(svc as any, 'fetchJson').mockResolvedValue({ quotes: [] });
-    await expect(svc.lookup('02315M107', 'US')).rejects.toBeInstanceOf(NotFoundException);
+    await expect(svc.lookup('ZZQX', 'US')).rejects.toBeInstanceOf(NotFoundException);
   });
 });

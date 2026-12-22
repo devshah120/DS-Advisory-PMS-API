@@ -45,9 +45,26 @@ export function isPricingMode(v: unknown): v is PricingMode {
   return typeof v === 'string' && (PRICING_MODES as readonly string[]).includes(v);
 }
 
+/**
+ * A security held under its CUSIP is always valued at par, never at a market
+ * or manual price (user decision 2026-12-22): these are CDs, bonds and 401(k)
+ * trust units no exchange quotes, and a stray quote for a reissued CUSIP would
+ * value the line at someone else's price. ISINs are not included: Indian
+ * mutual funds are held under their INF… ISIN and priced from AMFI.
+ */
+export function isParOnly(symbol: string | null | undefined): boolean {
+  return !!symbol && isCusip(symbol);
+}
+
+/** The pricing mode that applies: PAR_FIXED for a CUSIP whatever is stored, else the stored mode. */
+export function effectivePricingMode(symbol: string, stored: string | null | undefined): PricingMode {
+  if (isParOnly(symbol)) return 'PAR_FIXED';
+  return isPricingMode(stored) ? stored : 'LIVE_MARKET';
+}
+
 /** The price a non-live mode fixes, or null when the market decides. */
-export function fixedPriceOf(p: { pricingMode?: string | null; manualPrice?: number | null }): number | null {
-  if (p.pricingMode === 'PAR_FIXED') return PAR_PRICE;
+export function fixedPriceOf(p: { symbol?: string | null; pricingMode?: string | null; manualPrice?: number | null }): number | null {
+  if (isParOnly(p.symbol) || p.pricingMode === 'PAR_FIXED') return PAR_PRICE;
   if (p.pricingMode === 'MANUAL_PRICE' && typeof p.manualPrice === 'number' && Number.isFinite(p.manualPrice)) {
     return p.manualPrice;
   }

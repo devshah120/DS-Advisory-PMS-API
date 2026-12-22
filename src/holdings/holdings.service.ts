@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { assertLedgerWritesAllowed } from '../corporate-actions/demerger-lock';
 import { SecurityMasterService } from '../services/securityMasterService';
-import { PricingMode } from '../common/security-master';
+import { PricingMode, effectivePricingMode, isMissingName, isParOnly } from '../common/security-master';
 
 /**
  * What the holdings read adds to each row from the price lookup and the
@@ -289,6 +289,11 @@ export class HoldingsService {
     // A symbol no provider could price is handed to OpenFIGI in the
     // background (a CUSIP Yahoo has never heard of); the read does not wait.
     for (const ticker of failed) this.securityMaster?.resolveInBackground(ticker);
+    // A CUSIP never fails its quote (it is valued at par, see isParOnly), so
+    // one still carrying its code as its name is sent to OpenFIGI here instead.
+    for (const h of holdings) {
+      if (isParOnly(h.ticker) && isMissingName(h.company, h.ticker)) this.securityMaster?.resolveInBackground(h.ticker);
+    }
 
     const masters = (await this.securityMaster?.overlays(tickers).catch((): null => null)) ?? new Map();
 
@@ -298,7 +303,7 @@ export class HoldingsService {
         // The stored price is still shown, but the row says it is not live, so
         // the Needs Review badge and the pre-export check can flag it.
         priceFetchFailed: failed.has(h.ticker),
-        pricingMode: m?.pricingMode ?? 'LIVE_MARKET',
+        pricingMode: effectivePricingMode(h.ticker, m?.pricingMode),
         instrumentType: m?.instrumentType ?? null,
         assetCategory: m?.assetCategory ?? null,
         isManualOverride: !!m?.isManualOverride,

@@ -1,5 +1,5 @@
 import { QuoteUnavailableError } from '../market/market.service';
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { Role } from '@prisma/client';
 import { SecurityMasterService } from './securityMasterService';
 import { HoldingsService } from '../holdings/holdings.service';
@@ -38,20 +38,20 @@ describe('SecurityMasterService.update', () => {
   });
 
   it('writes a manual price of 0 as a locked override and revalues the rows at nil', async () => {
-    const h = delisted();
+    const h = { ...delisted(), ticker: 'DPTCQ', company: 'DPTCQ' };
     const prisma = fakePrisma([h]);
     const market = { invalidate: jest.fn() };
     const svc = new SecurityMasterService(prisma as any, market as any, {} as any, {} as any);
 
     const saved = await svc.update(
-      '247918105',
+      'DPTCQ',
       { company: 'Delisted Petroleum Corp', assetCategory: 'EQUITY', sector: 'delisted / written off', instrumentType: 'Delisted', pricingMode: 'MANUAL_PRICE', manualPrice: 0 },
       manager,
     );
 
     const profile = prisma.profiles[0];
     expect(profile).toMatchObject({
-      symbol: '247918105',
+      symbol: 'DPTCQ',
       company: 'Delisted Petroleum Corp',
       // Snapped onto the vocabulary's spelling.
       sector: 'Delisted / Written Off',
@@ -60,14 +60,30 @@ describe('SecurityMasterService.update', () => {
       instrumentType: 'Delisted',
       isManualOverride: true,
       classificationSource: 'MANUAL',
-      cusip: '247918105',
     });
     expect(h.currentPrice).toBe(0);
     expect((h as any).marketValue).toBe(0);
     expect((h as any).unrealizedPnL).toBeCloseTo(-785 * 5.34396);
     expect(h.company).toBe('Delisted Petroleum Corp');
-    expect(market.invalidate).toHaveBeenCalledWith('247918105');
+    expect(market.invalidate).toHaveBeenCalledWith('DPTCQ');
     expect(saved.holdingsUpdated).toBe(1);
+  });
+
+  it('values a CUSIP at par and refuses a market or manual price for it', async () => {
+    const h = delisted();
+    const prisma = fakePrisma([h]);
+    const svc = new SecurityMasterService(prisma as any, { invalidate: jest.fn() } as any, {} as any, {} as any);
+    const base = { company: '401(k) Index Trust', assetCategory: 'EQUITY', sector: '401(k) Index Trust', instrumentType: 'Index Trust' };
+
+    for (const pricingMode of ['MANUAL_PRICE', 'LIVE_MARKET']) {
+      await expect(svc.update('247918105', { ...base, pricingMode, manualPrice: 0 } as any, manager)).rejects.toBeInstanceOf(BadRequestException);
+    }
+    expect(prisma.profiles).toHaveLength(0);
+
+    const saved = await svc.update('247918105', { ...base, pricingMode: 'PAR_FIXED' } as any, manager);
+    expect(prisma.profiles[0]).toMatchObject({ pricingMode: 'PAR_FIXED', cusip: '247918105' });
+    expect(h.currentPrice).toBe(1);
+    expect(saved.pricingMode).toBe('PAR_FIXED');
   });
 
   it('pins PAR_FIXED to 1.00 and ignores any typed price', async () => {
@@ -100,26 +116,26 @@ describe('HoldingsService read with the master', () => {
 
   it('flags a failed quote, hands it to OpenFIGI, and overlays a manual override', async () => {
     const rows = [
-      { id: 'a', ticker: '02315M107', company: '02315M107', sector: 'Unclassified', industry: 'Unclassified', quantity: 10, averageCost: 281, currentPrice: 281 },
-      { id: 'b', ticker: '247918105', company: '247918105', sector: 'Unclassified', industry: 'Unclassified', quantity: 785, averageCost: 5.34, currentPrice: 5.34 },
+      { id: 'a', ticker: 'ZZQX', company: 'ZZQX', sector: 'Unclassified', industry: 'Unclassified', quantity: 10, averageCost: 281, currentPrice: 281 },
+      { id: 'b', ticker: 'DPTCQ', company: 'DPTCQ', sector: 'Unclassified', industry: 'Unclassified', quantity: 785, averageCost: 5.34, currentPrice: 5.34 },
     ];
     const market = {
       lookup: jest.fn(async (t: string) => {
-        if (t === '247918105') return { currentPrice: 0 }; // answered by the override store
+        if (t === 'DPTCQ') return { currentPrice: 0 }; // answered by the override store
         throw new Error('No symbol found');
       }),
     };
     const master = {
       resolveInBackground: jest.fn(),
       overlays: jest.fn(async () => new Map([
-        ['247918105', { company: 'Delisted Co', sector: 'Delisted / Written Off', industry: 'Unclassified', isManualOverride: true, pricingMode: 'MANUAL_PRICE', instrumentType: 'Delisted', assetCategory: 'EQUITY' }],
+        ['DPTCQ', { company: 'Delisted Co', sector: 'Delisted / Written Off', industry: 'Unclassified', isManualOverride: true, pricingMode: 'MANUAL_PRICE', instrumentType: 'Delisted', assetCategory: 'EQUITY' }],
       ])),
     };
     const svc = new HoldingsService({} as any, market as any, {} as any, master as any);
     const out = await (svc as any).withLivePrices(rows);
 
     expect(out[0]).toMatchObject({ priceFetchFailed: true, currentPrice: 281, pricingMode: 'LIVE_MARKET' });
-    expect(master.resolveInBackground).toHaveBeenCalledWith('02315M107');
+    expect(master.resolveInBackground).toHaveBeenCalledWith('ZZQX');
     expect(out[1]).toMatchObject({
       priceFetchFailed: false,
       currentPrice: 0,
@@ -130,5 +146,16 @@ describe('HoldingsService read with the master', () => {
       instrumentType: 'Delisted',
     });
     expect(out[1].unrealizedPnL).toBeCloseTo(-785 * 5.34);
+  });
+
+  it('marks a CUSIP as par even without a master row, and sends an unnamed one to OpenFIGI', async () => {
+    const rows = [{ id: 'a', ticker: '02315M107', company: '02315M107', sector: 'Unclassified', industry: 'Unclassified', quantity: 113.43, averageCost: 281, currentPrice: 1 }];
+    const market = { lookup: jest.fn(async () => ({ currentPrice: 1 })) };
+    const master = { resolveInBackground: jest.fn(), overlays: jest.fn(async () => new Map()) };
+    const svc = new HoldingsService({} as any, market as any, {} as any, master as any);
+    const [row] = await (svc as any).withLivePrices(rows);
+    expect(row).toMatchObject({ pricingMode: 'PAR_FIXED', currentPrice: 1, priceFetchFailed: false });
+    expect(row.marketValue).toBeCloseTo(113.43);
+    expect(master.resolveInBackground).toHaveBeenCalledWith('02315M107');
   });
 });
