@@ -220,7 +220,7 @@ export class ClientsService {
     const market: Market = (dto.market as Market) ?? DEFAULT_MARKET;
 
     // A household holds accounts from one book only — see FamiliesService.
-    await this.assertFamilyInMarket(dto.familyId, market);
+    await this.assertFamilyExists(dto.familyId);
     // And the manager must be allowed that book (Portfolio Managers > Books).
     await this.assertOwnerRunsBook(ownerId, market);
     const benchmark = await this.benchmarkFor(dto.benchmark, market);
@@ -363,25 +363,23 @@ export class ClientsService {
     return { id: row.id, code: row.code };
   }
 
-  private async assertFamilyInMarket(familyId: string | null | undefined, market: Market) {
+  /**
+   * The household must exist. It may be in either book: a household can hold
+   * an NRI's US and Indian accounts together, for the Global Consolidated view.
+   * Single-book views count only its home-book members (common/family-book.ts),
+   * so joining a household in the other book changes no figure in this one.
+   */
+  private async assertFamilyExists(familyId: string | null | undefined) {
     if (!familyId) return;
 
     const family = await this.prisma.family.findUnique({
       where: { id: familyId },
-      select: { name: true, market: true },
+      select: { id: true },
     });
     if (!family) {
       throw new BadRequestException({
         message: 'Please correct the highlighted fields.',
         errors: { familyId: 'That family no longer exists' },
-      });
-    }
-    if (family.market !== market) {
-      throw new BadRequestException({
-        message: 'Please correct the highlighted fields.',
-        errors: {
-          familyId: `"${family.name}" is in the ${family.market} book — a family holds accounts from one book only`,
-        },
       });
     }
   }
@@ -520,7 +518,7 @@ export class ClientsService {
     // not the payload's — otherwise an omitted `market` would fall back to the
     // US default and let an Indian client join a US household.
     if (dto.familyId !== undefined) {
-      await this.assertFamilyInMarket(dto.familyId, current.market as Market);
+      await this.assertFamilyExists(dto.familyId);
     }
     // Same book rule as the family check: validated against the mandate's own
     // market. Omitted from the payload, the stored benchmark is left alone.

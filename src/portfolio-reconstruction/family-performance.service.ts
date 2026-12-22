@@ -15,6 +15,19 @@ import { scopeLedger, scopePortfolio } from './asset-scope';
 import { ResolvedPeriod } from './periods';
 import { Market, benchmarksFor, currencyForMarket } from '../common/market-scope';
 import { Actor, assertOwns } from '../common/ownership-scope';
+import { homeBookMembers } from '../common/family-book';
+
+/**
+ * One account valued at both ends of a window, with its external flows inside
+ * it, all in the account's own currency. The input to the household engine
+ * (and, converted, to the Global Consolidated one).
+ */
+export interface MeasuredAccount<C extends { id: string; name: string } = { id: string; name: string; createdAt?: Date | null }> {
+  client: C;
+  openingValue: number;
+  closingValue: number;
+  flows: CashFlow[];
+}
 
 /**
  * One member account's contribution to the household figure.
@@ -212,6 +225,7 @@ export class FamilyPerformanceService {
           select: {
             id: true,
             name: true,
+            market: true,
             createdAt: true,
             benchmarkId: true,
             accountingMethod: true,
@@ -224,6 +238,11 @@ export class FamilyPerformanceService {
     // routes: a household's performance discloses its member roster.
     assertOwns(actor, family, 'Family');
     if (!family) throw new NotFoundException(`Family ${familyId} not found`);
+
+    // This sheet is in the home book's currency, so it measures the home-book
+    // members only. A household spanning both books is measured whole, in a
+    // base currency, by the Global Consolidated sheet (common/family-book.ts).
+    family.clients = homeBookMembers(family, family.clients);
 
     const { from, to } = resolved;
     const market = family.market as Market;
@@ -247,32 +266,7 @@ export class FamilyPerformanceService {
     // client's sheet uses, so a member's contribution here and that member's
     // own page are answered by the same code rather than by two engines.
     const measured = await Promise.all(
-      family.clients.map(async (c) => {
-        // The cash-flow method is retired product-wide: every member is
-        // measured transactionally regardless of what is stored, matching
-        // PerformanceService and PerformanceBaselineService. A member left
-        // as CASH_FLOW in the database must not compute differently in the
-        // household view than on their own Performance page.
-        const method: AccountingMethod = 'TRANSACTIONAL';
-        const [openPortfolio, closePortfolio, flows] = await Promise.all([
-          this.history.getPortfolioAsOf(c.id, from).then((p) => scopePortfolio(p, scope)),
-          this.history.getPortfolioAsOf(c.id, to).then((p) => scopePortfolio(p, scope)),
-          this.memberFlows(c.id, from, to, method, scope),
-        ]);
-        return {
-          client: c,
-          // Securities only, both ends — idle cash has no vote on a reported
-          // return. See the long note on PerformanceBaselineService.openingValue:
-          // a member's maintained cash balance never reaches the flow series, so
-          // leaving it inside the window's valuations made every "set cash" /
-          // "add cash" / "withdraw cash" edit register as household performance.
-          // The household must obey the same rule as the member's own sheet, or
-          // one member topping up their cash would move the family's number.
-          openingValue: openPortfolio.holdingsValue,
-          closingValue: closePortfolio.holdingsValue,
-          flows,
-        };
-      }),
+      family.clients.map((c) => this.measureAccount(c, from, to, scope)),
     );
 
     const openingValue = measured.reduce((s, m) => s + m.openingValue, 0);
@@ -299,7 +293,7 @@ export class FamilyPerformanceService {
       }
     }
 
-    const flows = this.householdFlows(measured, lateEntrants, from, to, openingValue, closingValue);
+    const flows = householdFlows(measured, lateEntrants, from, to, openingValue, closingValue);
 
     /**
      * One benchmark for the whole household, taken from the family's book.
@@ -360,52 +354,47 @@ export class FamilyPerformanceService {
           : null,
       assignedBenchmarkCode,
       memberCount: family.clients.length,
-      members: this.memberRows(measured, lateEntrants, from, to, closingValue),
+      members: memberRows(measured, lateEntrants, from, to, closingValue),
       lateEntrants,
     };
   }
 
   /**
-   * The household's flow series — the single input the headline is solved on.
-   *
-   * Built in the same unit-purchase convention the single-client engine uses
-   * (money in negative, money out positive):
-   *
-   *   1. The summed opening value of every member, at the window's start.
-   *   2. Every real member deposit/withdrawal inside the window, on its own
-   *      date, from every account, merged into ONE series and sorted. This is
-   *      the step that makes the household one account: a transfer out of one
-   *      member and into another on the same day nets to zero here, which is
-   *      right — the family neither gained nor lost money by moving it.
-   *   3. The arriving balance of any account that JOINED mid-window, as a
-   *      deposit on its entry date. Capital arriving, exactly like (2).
-   *   4. The summed closing value of every member, at the window's end.
+   * One account over the window, in its own currency: securities value at both
+   * ends and its external flows in between. The household sheet and the Global
+   * Consolidated sheet both measure members through this, so an account
+   * contributes the same figures to either.
    */
-  private householdFlows(
-    measured: Array<{ client: { id: string }; closingValue: number; flows: CashFlow[] }>,
-    lateEntrants: FamilyPeriodReturn['lateEntrants'],
+  async measureAccount<C extends { id: string; name: string }>(
+    c: C,
     from: Date,
     to: Date,
-    openingValue: number,
-    closingValue: number,
-  ): CashFlow[] {
-    const interior: CashFlow[] = measured.flatMap((m) => m.flows);
-
-    for (const entrant of lateEntrants) {
-      const m = measured.find((x) => x.client.id === entrant.clientId);
-      if (!m) continue;
-      // What the account was worth on the day it joined is not knowable without
-      // pricing it on that date; its closing value is the amount that must not
-      // be booked as household return, and dating it at entry is what stops the
-      // family from counting a new account's whole balance as performance. Any
-      // growth it earned after joining is still measured, because it is the
-      // difference between this dated deposit and the closing total.
-      interior.push({ date: entrant.entryDate, amount: -Math.abs(m.closingValue) });
-    }
-
-    interior.sort((a, b) => a.date.getTime() - b.date.getTime());
-
-    return [{ date: from, amount: -openingValue }, ...interior, { date: to, amount: closingValue }];
+    scope: AssetScope = 'ALL',
+  ): Promise<MeasuredAccount<C>> {
+    // The cash-flow method is retired product-wide: every member is
+    // measured transactionally regardless of what is stored, matching
+    // PerformanceService and PerformanceBaselineService. A member left
+    // as CASH_FLOW in the database must not compute differently in the
+    // household view than on their own Performance page.
+    const method: AccountingMethod = 'TRANSACTIONAL';
+    const [openPortfolio, closePortfolio, flows] = await Promise.all([
+      this.history.getPortfolioAsOf(c.id, from).then((p) => scopePortfolio(p, scope)),
+      this.history.getPortfolioAsOf(c.id, to).then((p) => scopePortfolio(p, scope)),
+      this.memberFlows(c.id, from, to, method, scope),
+    ]);
+    return {
+      client: c,
+      // Securities only, both ends — idle cash has no vote on a reported
+      // return. See the long note on PerformanceBaselineService.openingValue:
+      // a member's maintained cash balance never reaches the flow series, so
+      // leaving it inside the window's valuations made every "set cash" /
+      // "add cash" / "withdraw cash" edit register as household performance.
+      // The household must obey the same rule as the member's own sheet, or
+      // one member topping up their cash would move the family's number.
+      openingValue: openPortfolio.holdingsValue,
+      closingValue: closePortfolio.holdingsValue,
+      flows,
+    };
   }
 
   /**
@@ -449,95 +438,6 @@ export class FamilyPerformanceService {
     const isHouseBaseline = isBulkImportClient({ baselineDate: baseline?.baselineDate });
 
     return valuedWindowFlows(scopeLedger(rows, scope), method, from, to, undefined, isHouseBaseline);
-  }
-
-  /**
-   * Per-member rows for the breakdown table.
-   *
-   * Each member's own return is solved on that member's own flows — the same
-   * construction its individual sheet uses — so the two agree. These do NOT
-   * sum or average to the household figure above, and are not meant to: the
-   * household is solved on merged flows for the reasons in the class doc. The
-   * column that DOES reconcile to the household is `gain`, which sums exactly.
-   */
-  private memberRows(
-    measured: Array<{
-      client: { id: string; name: string };
-      openingValue: number;
-      closingValue: number;
-      flows: CashFlow[];
-    }>,
-    lateEntrants: FamilyPeriodReturn['lateEntrants'],
-    from: Date,
-    to: Date,
-    householdClosing: number,
-  ): FamilyMemberPerformance[] {
-    return measured
-      .map((m): FamilyMemberPerformance => {
-        const entrant = lateEntrants.find((e) => e.clientId === m.client.id);
-
-        // A late entrant's balance enters the HOUSEHOLD series as a deposit on
-        // its entry date (see householdFlows). Its member row books the same
-        // arrival as a flow, so its gain is what the household credits it with
-        // and the Net Gain column sums exactly to the household's.
-        const arrival = entrant ? m.closingValue : 0;
-        const netFlows = m.flows.reduce((sum, f) => sum - f.amount, 0) + arrival;
-        const gain = m.closingValue - m.openingValue - netFlows;
-
-        const memberFlows: CashFlow[] = [
-          ...(m.openingValue > 0 ? [{ date: from, amount: -m.openingValue }] : []),
-          ...m.flows,
-        ];
-        const capitalFrom = capitalStartDate(memberFlows);
-        const sinceDate =
-          m.openingValue > 0 ? undefined : entrant?.entryDate ?? capitalFrom ?? undefined;
-
-        const base = {
-          clientId: m.client.id,
-          clientName: m.client.name,
-          openingValue: m.openingValue,
-          closingValue: m.closingValue,
-          netFlows,
-          gain,
-          entryDate: entrant?.entryDate,
-          sinceDate,
-          weight: householdClosing > 0 ? m.closingValue / householdClosing : 0,
-        };
-
-        // Imputed at its closing value, a late entrant's arrival has no
-        // recorded cost to measure growth against — any rate would be invented.
-        if (entrant) {
-          return {
-            ...base,
-            returnPct: null,
-            annualizedReturnPct: null,
-            returnReason: 'Joined the household during this period',
-          };
-        }
-        if (!capitalFrom) {
-          return {
-            ...base,
-            returnPct: null,
-            annualizedReturnPct: null,
-            returnReason: 'No opening value or capital inflow in this window',
-          };
-        }
-
-        // Solved from the day this account's capital arrived: the window's
-        // start when it had an opening value, its first purchase when it was
-        // funded mid-window. A single deposit therefore reads exactly
-        // gain ÷ capital, and the figure matches the member's own sheet.
-        const solved = xirr([...memberFlows, { date: to, amount: m.closingValue }]);
-        const annualized = solved.status === 'ok' ? solved.rate : null;
-
-        return {
-          ...base,
-          returnPct: annualized !== null ? periodMwrr(annualized, capitalFrom, to) : null,
-          annualizedReturnPct: wholeDays(capitalFrom, to) >= 30 ? annualized : null,
-          returnReason: solved.status === 'no-solution' ? solved.reason : undefined,
-        };
-      })
-      .sort((a, b) => b.closingValue - a.closingValue);
   }
 
   /**
@@ -590,4 +490,136 @@ export class FamilyPerformanceService {
       lateEntrants: [],
     };
   }
+}
+
+/**
+ * The household's flow series — the single input the headline is solved on.
+ *
+ * Built in the same unit-purchase convention the single-client engine uses
+ * (money in negative, money out positive):
+ *
+ *   1. The summed opening value of every member, at the window's start.
+ *   2. Every real member deposit/withdrawal inside the window, on its own
+ *      date, from every account, merged into ONE series and sorted. This is
+ *      the step that makes the household one account: a transfer out of one
+ *      member and into another on the same day nets to zero here, which is
+ *      right — the family neither gained nor lost money by moving it.
+ *   3. The arriving balance of any account that JOINED mid-window, as a
+ *      deposit on its entry date. Capital arriving, exactly like (2).
+ *   4. The summed closing value of every member, at the window's end.
+ */
+export function householdFlows(
+  measured: Array<{ client: { id: string }; closingValue: number; flows: CashFlow[] }>,
+  lateEntrants: FamilyPeriodReturn['lateEntrants'],
+  from: Date,
+  to: Date,
+  openingValue: number,
+  closingValue: number,
+): CashFlow[] {
+  const interior: CashFlow[] = measured.flatMap((m) => m.flows);
+
+  for (const entrant of lateEntrants) {
+    const m = measured.find((x) => x.client.id === entrant.clientId);
+    if (!m) continue;
+    // What the account was worth on the day it joined is not knowable without
+    // pricing it on that date; its closing value is the amount that must not
+    // be booked as household return, and dating it at entry is what stops the
+    // family from counting a new account's whole balance as performance. Any
+    // growth it earned after joining is still measured, because it is the
+    // difference between this dated deposit and the closing total.
+    interior.push({ date: entrant.entryDate, amount: -Math.abs(m.closingValue) });
+  }
+
+  interior.sort((a, b) => a.date.getTime() - b.date.getTime());
+
+  return [{ date: from, amount: -openingValue }, ...interior, { date: to, amount: closingValue }];
+}
+
+/**
+ * Per-member rows for the breakdown table.
+ *
+ * Each member's own return is solved on that member's own flows — the same
+ * construction its individual sheet uses — so the two agree. These do NOT
+ * sum or average to the household figure above, and are not meant to: the
+ * household is solved on merged flows for the reasons in the class doc. The
+ * column that DOES reconcile to the household is `gain`, which sums exactly.
+ */
+export function memberRows(
+  measured: Array<{
+    client: { id: string; name: string };
+    openingValue: number;
+    closingValue: number;
+    flows: CashFlow[];
+  }>,
+  lateEntrants: FamilyPeriodReturn['lateEntrants'],
+  from: Date,
+  to: Date,
+  householdClosing: number,
+): FamilyMemberPerformance[] {
+  return measured
+    .map((m): FamilyMemberPerformance => {
+      const entrant = lateEntrants.find((e) => e.clientId === m.client.id);
+
+      // A late entrant's balance enters the HOUSEHOLD series as a deposit on
+      // its entry date (see householdFlows). Its member row books the same
+      // arrival as a flow, so its gain is what the household credits it with
+      // and the Net Gain column sums exactly to the household's.
+      const arrival = entrant ? m.closingValue : 0;
+      const netFlows = m.flows.reduce((sum, f) => sum - f.amount, 0) + arrival;
+      const gain = m.closingValue - m.openingValue - netFlows;
+
+      const memberFlows: CashFlow[] = [
+        ...(m.openingValue > 0 ? [{ date: from, amount: -m.openingValue }] : []),
+        ...m.flows,
+      ];
+      const capitalFrom = capitalStartDate(memberFlows);
+      const sinceDate =
+        m.openingValue > 0 ? undefined : entrant?.entryDate ?? capitalFrom ?? undefined;
+
+      const base = {
+        clientId: m.client.id,
+        clientName: m.client.name,
+        openingValue: m.openingValue,
+        closingValue: m.closingValue,
+        netFlows,
+        gain,
+        entryDate: entrant?.entryDate,
+        sinceDate,
+        weight: householdClosing > 0 ? m.closingValue / householdClosing : 0,
+      };
+
+      // Imputed at its closing value, a late entrant's arrival has no
+      // recorded cost to measure growth against — any rate would be invented.
+      if (entrant) {
+        return {
+          ...base,
+          returnPct: null,
+          annualizedReturnPct: null,
+          returnReason: 'Joined the household during this period',
+        };
+      }
+      if (!capitalFrom) {
+        return {
+          ...base,
+          returnPct: null,
+          annualizedReturnPct: null,
+          returnReason: 'No opening value or capital inflow in this window',
+        };
+      }
+
+      // Solved from the day this account's capital arrived: the window's
+      // start when it had an opening value, its first purchase when it was
+      // funded mid-window. A single deposit therefore reads exactly
+      // gain ÷ capital, and the figure matches the member's own sheet.
+      const solved = xirr([...memberFlows, { date: to, amount: m.closingValue }]);
+      const annualized = solved.status === 'ok' ? solved.rate : null;
+
+      return {
+        ...base,
+        returnPct: annualized !== null ? periodMwrr(annualized, capitalFrom, to) : null,
+        annualizedReturnPct: wholeDays(capitalFrom, to) >= 30 ? annualized : null,
+        returnReason: solved.status === 'no-solution' ? solved.reason : undefined,
+      };
+    })
+    .sort((a, b) => b.closingValue - a.closingValue);
 }

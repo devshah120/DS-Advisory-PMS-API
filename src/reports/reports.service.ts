@@ -11,6 +11,7 @@ import {
 import { Market, currencyForMarket } from '../common/market-scope';
 import { Actor, assertOwns, clientWhere, ownedWhere } from '../common/ownership-scope';
 
+import { homeBookMembers } from '../common/family-book';
 export interface ClientFeeRow {
   clientId: string;
   clientName: string;
@@ -510,7 +511,7 @@ export class ReportsService {
       where: { id: familyId },
       include: {
         clients: {
-          select: { id: true, name: true, status: true, inceptionDate: true },
+          select: { id: true, name: true, market: true, status: true, inceptionDate: true },
           orderBy: { name: 'asc' },
         },
       },
@@ -540,7 +541,9 @@ export class ReportsService {
     const lines: ClientFeeRow[] = [];
     const unbilled: UnbilledMember[] = [];
 
-    for (const member of family.clients) {
+    // Home-book members only: the invoice is in the home book's currency and
+    // bills that book's fee rows (common/family-book.ts).
+    for (const member of homeBookMembers(family, family.clients)) {
       const row = byClient.get(member.id);
       if (row) {
         lines.push(row);
@@ -639,14 +642,14 @@ export class ReportsService {
         ...(market ? { market } : {}),
         ...ownedWhere(actor),
       },
-      include: { clients: { select: { id: true } } },
+      include: { clients: { select: { id: true, market: true } } },
       orderBy: { name: 'asc' },
     });
 
     return families.map((f) => ({
       id: f.id,
       name: f.name,
-      memberCount: f.clients.length,
+      memberCount: homeBookMembers(f, f.clients).length,
     }));
   }
 }

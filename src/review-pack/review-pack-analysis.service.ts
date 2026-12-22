@@ -19,6 +19,7 @@ import {
   SectorRow,
 } from './review-pack.types';
 
+import { homeBookMembers } from '../common/family-book';
 interface SubjectMeta {
   id: string;
   name: string;
@@ -195,7 +196,7 @@ export class ReviewPackAnalysisService {
   ): Promise<PortfolioAnalysis> {
     const family = await this.prisma.family.findUnique({
       where: { id: familyId },
-      include: { clients: { select: { id: true } } },
+      include: { clients: { select: { id: true, market: true } } },
     });
     assertOwns(actor, family, 'Family');
     if (!family) throw new NotFoundException('Family not found');
@@ -215,7 +216,8 @@ export class ReviewPackAnalysisService {
     // Aggregate member positions at both ends of the window by symbol — spec
     // §60: "aggregate holdings by symbol, sector, market value, P&L,
     // contribution... do not sum individual percentage returns."
-    const memberIds = family.clients.map((c) => c.id);
+    // Home-book members: the pack is in one currency (common/family-book.ts).
+    const memberIds = homeBookMembers(family, family.clients).map((c) => c.id);
     const [openPositions, closePositions, txns] = await Promise.all([
       this.aggregateMemberPositions(memberIds, resolved.from),
       this.aggregateMemberPositions(memberIds, resolved.to),
@@ -561,9 +563,9 @@ export class ReviewPackAnalysisService {
         : (
             await this.prisma.family.findUnique({
               where: { id: subjectId },
-              select: { clients: { select: { id: true } } },
-            })
-          )?.clients.map((c) => c.id) ?? [];
+              select: { market: true, clients: { select: { id: true, market: true } } },
+            }).then((f) => (f ? homeBookMembers(f, f.clients) : []))
+          ).map((c) => c.id);
 
     if (clientIds.length === 0) return [];
 

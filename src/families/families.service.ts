@@ -21,6 +21,7 @@ import {
   HoldingsAsOfMember,
   buildHoldingsAsOf,
 } from '../portfolio-reconstruction/holdings-as-of';
+import { homeBookMembers, otherBookMembers } from '../common/family-book';
 import { CreateFamilyDto } from './dto/create-family.dto';
 import { UpdateFamilyDto } from './dto/update-family.dto';
 import {
@@ -175,6 +176,11 @@ export class FamiliesService {
   /**
    * Families in one book, each with a light member summary — enough for the
    * selector to read "Shah Family · 4 accounts" without loading every holding.
+   *
+   * `members` / `memberCount` are the HOME-book members, the ones every
+   * single-book view counts (see common/family-book.ts). Members from the
+   * other book are listed apart in `otherBookMembers`; they count only in the
+   * Global Consolidated view.
    */
   async findAll(market?: Market, actor?: Actor) {
     const families = await this.prisma.family.findMany({
@@ -183,22 +189,12 @@ export class FamiliesService {
         ...(actor ? ownedWhere(actor) : {}),
       },
       include: {
-        clients: { select: { id: true, name: true }, orderBy: { name: 'asc' } },
+        clients: { select: { id: true, name: true, market: true }, orderBy: { name: 'asc' } },
       },
       orderBy: { name: 'asc' },
     });
 
-    return families.map((f) => ({
-      id: f.id,
-      name: f.name,
-      market: f.market as Market,
-      currency: currencyForMarket(f.market as Market),
-      notes: f.notes,
-      memberCount: f.clients.length,
-      members: f.clients,
-      createdAt: f.createdAt,
-      updatedAt: f.updatedAt,
-    }));
+    return families.map((f) => this.summary(f, f.clients));
   }
 
   async findOne(id: string, actor: Actor) {
@@ -206,7 +202,7 @@ export class FamiliesService {
       where: { id },
       include: {
         clients: {
-          select: { id: true, name: true, accountNumber: true, broker: true, cashBalance: true },
+          select: { id: true, name: true, market: true, accountNumber: true, broker: true, cashBalance: true },
           orderBy: { name: 'asc' },
         },
       },
@@ -215,16 +211,28 @@ export class FamiliesService {
     // 404 for absent and for someone else's alike — a household lists its
     // member client names, so confirming one exists leaks the roster.
     assertOwns(actor, family, 'Family');
+    return this.summary(family!, family!.clients);
+  }
+
+  private summary<C extends { id: string; name: string; market: string }>(
+    f: { id: string; name: string; market: string; notes: string | null; createdAt: Date; updatedAt: Date },
+    clients: C[],
+  ) {
+    const home = homeBookMembers(f, clients);
+    const other = otherBookMembers(f, clients);
     return {
-      id: family!.id,
-      name: family!.name,
-      market: family!.market as Market,
-      currency: currencyForMarket(family!.market as Market),
-      notes: family!.notes,
-      memberCount: family!.clients.length,
-      members: family!.clients,
-      createdAt: family!.createdAt,
-      updatedAt: family!.updatedAt,
+      id: f.id,
+      name: f.name,
+      market: f.market as Market,
+      currency: currencyForMarket(f.market as Market),
+      notes: f.notes,
+      memberCount: home.length,
+      members: home,
+      otherBookMembers: other.map((c) => ({ id: c.id, name: c.name, market: c.market as Market })),
+      /** Every member, both books — the Global view's household. */
+      totalMemberCount: clients.length,
+      createdAt: f.createdAt,
+      updatedAt: f.updatedAt,
     };
   }
 
@@ -264,15 +272,18 @@ export class FamiliesService {
   /**
    * Replaces the household's membership wholesale.
    *
-   * Every candidate must already be in the family's own book — an INR mandate
-   * and a USD one cannot be summed into one portfolio value, and the codebase
-   * carries no FX rate that would make such a total meaningful. Rejecting here
-   * is deliberate: the alternative is a number that looks right and isn't.
+   * Members may come from EITHER book. This used to refuse any account outside
+   * the family's own book, because no FX rate existed to make an INR + USD
+   * total mean anything. The Global Consolidated view now converts at the
+   * USD/INR spot rate, so an NRI's US and Indian mandates can be one household.
+   * Every single-book view still counts only the home-book members
+   * (common/family-book.ts), so no figure in one currency ever picks up the
+   * other book's amounts.
    */
   private async setMembers(
     familyId: string,
     clientIds: string[],
-    market: Market,
+    _market: Market,
     actor: Actor,
   ) {
     const ids = [...new Set(clientIds.filter(Boolean))];
@@ -290,15 +301,6 @@ export class FamiliesService {
       const missing = ids.filter((id) => !candidates.some((c) => c.id === id));
       if (missing.length > 0) {
         throw new BadRequestException(`No client found for id(s): ${missing.join(', ')}`);
-      }
-
-      const foreign = candidates.filter((c) => c.market !== market);
-      if (foreign.length > 0) {
-        throw new BadRequestException(
-          `A family holds accounts from one book only. ` +
-            `${foreign.map((c) => c.name).join(', ')} ` +
-            `${foreign.length === 1 ? 'is' : 'are'} not in the ${market} book.`,
-        );
       }
     }
 
@@ -353,6 +355,7 @@ export class FamiliesService {
           select: {
             id: true,
             name: true,
+            market: true,
             cashBalance: true,
             holdings: true,
           },
@@ -365,9 +368,11 @@ export class FamiliesService {
     if (!family) throw new NotFoundException(`Family ${id} not found`);
 
     const market = family.market as Market;
+    // One currency: the home book's members only (common/family-book.ts).
+    const clients = homeBookMembers(family, family.clients);
 
     // Every open lot across the household, tagged with its owning account.
-    const lots = family.clients.flatMap((c) =>
+    const lots = clients.flatMap((c) =>
       c.holdings
         .filter((h) => Math.abs(h.quantity) > CLOSED_POSITION_EPSILON)
         .map((h) => ({ ...h, clientId: c.id, clientName: c.name })),
@@ -433,7 +438,7 @@ export class FamiliesService {
     const totalMarketValue = [...merged.values()].reduce((s, p) => s + p.marketValue, 0);
     // Summed per member, never per position — a client's balance must be
     // counted once for the household, not once for every lot they own.
-    const cashBalance = family.clients.reduce((s, c) => s + c.cashBalance, 0);
+    const cashBalance = clients.reduce((s, c) => s + c.cashBalance, 0);
     const totalPortfolioValue = totalMarketValue + cashBalance;
 
     const positions: FamilyPosition[] = [...merged.values()]
@@ -482,7 +487,7 @@ export class FamiliesService {
       .sort((a, b) => b.marketValue - a.marketValue);
 
     // --- member summaries ---
-    const members = family.clients.map((c) => {
+    const members = clients.map((c) => {
       const marketValue = c.holdings
         .filter((h) => Math.abs(h.quantity) > CLOSED_POSITION_EPSILON)
         .reduce((s, h) => s + h.quantity * (livePrice.get(h.ticker) ?? h.currentPrice), 0);
@@ -540,6 +545,7 @@ export class FamiliesService {
           select: {
             id: true,
             name: true,
+            market: true,
             holdings: { select: { ticker: true, company: true } },
           },
           orderBy: { name: 'asc' },
@@ -548,12 +554,13 @@ export class FamiliesService {
     });
     assertOwns(actor, family, 'Family');
     if (!family) throw new NotFoundException(`Family ${id} not found`);
-    if (family.clients.length === 0) {
-      throw new BadRequestException(`${family.name} has no member accounts to report on.`);
+    const clients = homeBookMembers(family, family.clients);
+    if (clients.length === 0) {
+      throw new BadRequestException(`${family.name} has no member accounts in its ${family.market} book to report on.`);
     }
 
     const members: HoldingsAsOfMember[] = [];
-    for (const c of family.clients) {
+    for (const c of clients) {
       try {
         members.push({
           clientId: c.id,

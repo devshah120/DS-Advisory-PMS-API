@@ -27,6 +27,8 @@ import { ReviewPackModule } from './review-pack/review-pack.module';
 import { ReconciliationModule } from './reconciliation/reconciliation.module';
 import { MarketScannerModule } from './market-scanner/market-scanner.module';
 import { ZerodhaModule } from './broker/zerodha/zerodha.module';
+import { FxModule } from './fx/fx.module';
+import { ConsolidatedModule } from './consolidated/consolidated.module';
 import { SeatLockInterceptor } from './subscription/seat-lock.interceptor';
 import { ImpersonationInterceptor } from './auth/impersonation';
 
@@ -71,6 +73,9 @@ import { ImpersonationInterceptor } from './auth/impersonation';
     MarketScannerModule,
     // Holdings and trades read from clients' Zerodha accounts. See zerodha.service.ts.
     ZerodhaModule,
+    // USD/INR spot (nightly refresh) and the Global Consolidated view of both books.
+    FxModule,
+    ConsolidatedModule,
   ],
   // Closes the API to a manager whose seat lapsed. Global, so no controller
   // can forget it; see SeatLockInterceptor for what it lets through.

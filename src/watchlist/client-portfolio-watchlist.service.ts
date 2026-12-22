@@ -16,6 +16,7 @@ import { Market, currencyForMarket, parseMarket } from '../common/market-scope';
 import { Actor, assertCanAccessClient, assertOwns } from '../common/ownership-scope';
 import { computePeriodReturn, trackedBenchmarks } from './watchlist.service';
 
+import { homeBookMembers } from '../common/family-book';
 const MS_PER_DAY = 86_400_000;
 const DAYS_PER_YEAR = 365;
 
@@ -384,13 +385,14 @@ export class ClientPortfolioWatchlistService {
         ownerId: true,
         name: true,
         market: true,
-        clients: { select: { id: true, name: true, inceptionDate: true }, orderBy: { name: 'asc' } },
+        clients: { select: { id: true, name: true, market: true, inceptionDate: true }, orderBy: { name: 'asc' } },
       },
     });
     // 404 for absent and for someone else's alike: the rows disclose every
     // member's positions.
     assertOwns(actor, family, 'Family');
-    const household = family!;
+    // Home-book members only: one book, one currency (common/family-book.ts).
+    const household = { ...family!, clients: homeBookMembers(family!, family!.clients) };
 
     const market = parseMarket(household.market);
     const inception = household.clients.length

@@ -18,6 +18,7 @@ import { Actor, assertOwns } from '../common/ownership-scope';
 import { parseAssetScope } from '../common/asset-class';
 import { SecurityNamesService } from './security-names.service';
 
+import { homeBookMembers } from '../common/family-book';
 type AuthedRequest = { user: Actor };
 
 /**
@@ -70,9 +71,10 @@ export class FamilyPerformanceController {
   private async householdInceptionFor(familyId: string): Promise<Date | undefined> {
     const family = await this.prisma.family.findUnique({
       where: { id: familyId },
-      select: { clients: { select: { inceptionDate: true } } },
+      select: { market: true, clients: { select: { inceptionDate: true, market: true } } },
     });
-    const dates = family?.clients.map((c) => c.inceptionDate) ?? [];
+    // The home-book members the sheet measures (common/family-book.ts).
+    const dates = family ? homeBookMembers(family, family.clients).map((c) => c.inceptionDate) : [];
     if (dates.length === 0) return undefined;
     return new Date(Math.min(...dates.map((d) => d.getTime())));
   }

@@ -51,6 +51,8 @@ function build(members: MemberSpec[], opts: { familyMarket?: string } = {}) {
         clients: members.map((m) => ({
           id: m.id,
           name: m.name,
+          // Same book as the family: the invoice bills home-book members.
+          market: opts.familyMarket ?? 'INDIA',
           status: m.status ?? 'ACTIVE',
           inceptionDate: m.inceptionDate,
         })),

@@ -47,6 +47,8 @@ function build(members: MemberSpec[]) {
         clients: members.map((m) => ({
           id: m.id,
           name: m.name,
+          // Same book as the family: the household sheet counts home-book members.
+          market: 'INDIA',
           createdAt: m.createdAt ?? new Date('2026-01-01T00:00:00.000Z'),
           benchmarkId: null as string | null,
         })),

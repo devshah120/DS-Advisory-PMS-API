@@ -56,6 +56,7 @@ describe('FamiliesService.aggregate', () => {
         {
           id: 'c1',
           name: 'Amit Shah',
+          market: 'INDIA',
           cashBalance: 5000,
           holdings: [
             { ticker: RELIANCE, company: 'Reliance', sector: 'Energy', industry: 'Oil & Gas', quantity: 10, averageCost: 1000, currentPrice: 1500, realizedPnL: 0 },
@@ -64,6 +65,7 @@ describe('FamiliesService.aggregate', () => {
         {
           id: 'c2',
           name: 'Priya Shah',
+          market: 'INDIA',
           cashBalance: 1000,
           holdings: [
             { ticker: RELIANCE, company: 'Reliance', sector: 'Energy', industry: 'Oil & Gas', quantity: 90, averageCost: 2000, currentPrice: 1500, realizedPnL: 0 },
@@ -101,6 +103,7 @@ describe('FamiliesService.aggregate', () => {
         {
           id: 'c1',
           name: 'Amit Shah',
+          market: 'INDIA',
           cashBalance: 0,
           holdings: [
             { ticker: RELIANCE, company: 'Reliance', sector: 'Energy', industry: 'Oil & Gas', quantity: 100, averageCost: 1000, currentPrice: 1000, realizedPnL: 0 },
@@ -111,6 +114,7 @@ describe('FamiliesService.aggregate', () => {
         {
           id: 'c2',
           name: 'Priya Shah',
+          market: 'INDIA',
           cashBalance: 0,
           holdings: [
             { ticker: TCS, company: 'TCS', sector: 'Technology', industry: 'IT', quantity: 100, averageCost: 3000, currentPrice: 3000, realizedPnL: 0 },
@@ -141,6 +145,7 @@ describe('FamiliesService.aggregate', () => {
         {
           id: 'c1',
           name: 'Amit Shah',
+          market: 'INDIA',
           cashBalance: 0,
           holdings: [
             { ticker: RELIANCE, company: 'Reliance', sector: 'Energy', industry: 'Oil & Gas', quantity: 10, averageCost: 1000, currentPrice: 1200, realizedPnL: 0 },
@@ -157,7 +162,43 @@ describe('FamiliesService.aggregate', () => {
     expect(result.positions[0].marketValue).toBeCloseTo(12_000, 6);
   });
 
-  it('refuses a member from another book', async () => {
+  it('leaves a member from the other book out of the home-book roll-up', async () => {
+    // An NRI household: an Indian account and a US one. The Holdings drawer is
+    // a rupee view, so the dollar account must not be summed into it — it
+    // counts only in the Global Consolidated view, converted at the FX rate.
+    const service = build(
+      [
+        {
+          id: 'c1',
+          name: 'Amit Shah',
+          market: 'INDIA',
+          cashBalance: 1000,
+          holdings: [
+            { ticker: RELIANCE, company: 'Reliance', sector: 'Energy', industry: 'Oil & Gas', quantity: 10, averageCost: 1000, currentPrice: 1000, realizedPnL: 0 },
+          ],
+        },
+        {
+          id: 'c2',
+          name: 'Amit Shah (US)',
+          market: 'US',
+          cashBalance: 500,
+          holdings: [
+            { ticker: 'AAPL', company: 'Apple', sector: 'Technology', industry: 'Hardware', quantity: 10, averageCost: 150, currentPrice: 200, realizedPnL: 0 },
+          ],
+        },
+      ],
+      { [RELIANCE]: 1000, AAPL: 200 },
+    );
+
+    const result = await service.aggregate('fam1', SUPER_ADMIN);
+
+    expect(result.members.map((m) => m.id)).toEqual(['c1']);
+    expect(result.positions.map((p) => p.ticker)).toEqual([RELIANCE]);
+    expect(result.totals.cashBalance).toBe(1000);
+    expect(result.totals.portfolioValue).toBeCloseTo(11_000, 6);
+  });
+
+  it('accepts a member from the other book', async () => {
     const prisma = {
       family: { create: jest.fn(), findUnique: jest.fn() },
       client: {
@@ -172,10 +213,23 @@ describe('FamiliesService.aggregate', () => {
     const service = new FamiliesService(prisma, {} as MarketService, {} as PortfolioReconstructionService);
 
     // setMembers is private; reached through the update path it guards.
-    // The Super Admin actor makes the ownership filter a no-op so this keeps
-    // testing the cross-book rule rather than the ownership one.
+    // Households may span both books since the Global Consolidated view.
+    await (service as any).setMembers('fam1', ['c1', 'c2'], 'INDIA', SUPER_ADMIN);
+    expect((prisma as any).client.updateMany).toHaveBeenLastCalledWith({
+      where: { id: { in: ['c1', 'c2'] } },
+      data: { familyId: 'fam1' },
+    });
+  });
+
+  it('still refuses an account the caller cannot see', async () => {
+    const prisma = {
+      family: { create: jest.fn(), findUnique: jest.fn() },
+      client: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn() },
+    } as unknown as PrismaService;
+    const service = new FamiliesService(prisma, {} as MarketService, {} as PortfolioReconstructionService);
+
     await expect(
-      (service as any).setMembers('fam1', ['c1', 'c2'], 'INDIA', SUPER_ADMIN),
+      (service as any).setMembers('fam1', ['c9'], 'INDIA', SUPER_ADMIN),
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 });

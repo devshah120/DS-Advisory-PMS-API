@@ -22,6 +22,7 @@ import {
   attributeSecurities,
 } from './security-attribution';
 
+import { homeBookMembers } from '../common/family-book';
 /**
  * One column of the multi-period matrix. Carries the raw engine figures, not a
  * pre-chosen basis: the frontend passes each column through `returnBasis()`,
@@ -352,14 +353,17 @@ export class PerformanceInsightsService {
       select: {
         id: true,
         ownerId: true,
-        clients: { select: { id: true, createdAt: true } },
+        market: true,
+        clients: { select: { id: true, createdAt: true, market: true } },
       },
     });
     // The attribution lists every member's positions: same 404 rule as the sheet.
     assertOwns(actor, family, 'Family');
     if (!family) throw new NotFoundException(`Family ${familyId} not found`);
 
-    const accounts = await Promise.all(family.clients.map((c) => this.account(c, resolved, scope)));
+    // Home-book members, as on the household sheet it explains (common/family-book.ts).
+    const members = homeBookMembers(family, family.clients);
+    const accounts = await Promise.all(members.map((c) => this.account(c, resolved, scope)));
     return attributeSecurities({ from: resolved.from, to: resolved.to, accounts });
   }
 
