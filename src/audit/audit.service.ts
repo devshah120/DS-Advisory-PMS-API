@@ -131,7 +131,7 @@ export class AuditService {
    *
    * Super Admin: everything. Advisor: lines about their own clients, plus
    * lines written by themselves or their RMs (a security override names no
-   * client). Nobody else reaches this: the controller requires audit.read.
+   * client). Nobody else reaches this: the controller is Super Admin only.
    */
   async list(actor: Actor, q: AuditQuery) {
     const limit = Math.min(Math.max(Number(q.limit) || 50, 1), 200);

@@ -1,5 +1,7 @@
 import { Controller, Get, Post, Param, Query, Req, UseGuards } from '@nestjs/common';
+import { Role } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { Roles, RolesGuard } from '../common/auth/roles.guard';
 import { FundamentalService } from './fundamental.service';
 import { ApiRepository } from './api.repository';
 import { RefreshScheduler } from './refresh.scheduler';
@@ -7,8 +9,10 @@ import { Actor } from '../common/ownership-scope';
 
 type AuthedRequest = { user: Actor };
 
+/** Super Admin only (user decision 2026-12-22). */
 @Controller('fundamentals')
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(Role.SUPER_ADMIN)
 export class FundamentalsController {
   constructor(
     private fundamentalService: FundamentalService,
