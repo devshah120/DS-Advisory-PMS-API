@@ -44,6 +44,7 @@ export interface FxQuote {
   rateDate: string;
 }
 
+/** One session's close. In DOLLARS: the ledger is a US book's, so its amounts are too. */
 export interface DailyCloseRaw {
   /** YYYY-MM-DD, the exchange's trading day. */
   date: string;
@@ -59,6 +60,11 @@ export interface ScheduleFaInput {
   fx: (day: string) => FxQuote | null;
   /** ticker → company or fund name. */
   names: Map<string, string>;
+  /**
+   * ticker → country, for a security listed outside the US (7203.T). Its
+   * country code is left blank for the CA to fill in.
+   */
+  countries?: Map<string, string>;
   /**
    * The client's dividend withholding percent, if one is set. Dividend rows
    * are booked NET of it, and Schedule FA wants the gross.
@@ -334,8 +340,8 @@ export function buildScheduleFa(input: ScheduleFaInput): ScheduleFaResult {
 
     result.rows.push({
       ticker,
-      countryName: SCHEDULE_FA_COUNTRY,
-      countryCode: SCHEDULE_FA_COUNTRY_CODE,
+      countryName: input.countries?.get(ticker) ?? SCHEDULE_FA_COUNTRY,
+      countryCode: input.countries?.has(ticker) ? '' : SCHEDULE_FA_COUNTRY_CODE,
       entityName: names.get(ticker) ?? ticker,
       acquiredOn,
       initialValueUsd,

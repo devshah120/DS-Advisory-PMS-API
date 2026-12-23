@@ -1,6 +1,6 @@
 import type { Market } from '@prisma/client';
 import { sumOf, toNumber } from '../../common/decimal';
-import { currencyForMarket } from '../../common/market-scope';
+import { nativeCurrencyOf } from '../../common/trade-currency';
 import type { NormalizedCorporateAction, SourceTier } from '../corporate-action.types';
 
 export type DistributionType = 'recurring' | 'special' | 'supplemental' | 'irregular' | 'unknown';
@@ -44,7 +44,7 @@ export function combineDividends(
   return [...groups.values()].map((parts) => {
     const first = parts[0];
     const market = from.market(first.symbol);
-    const currency = first.currency ?? currencyForMarket(market);
+    const currency = first.currency ?? nativeCurrencyOf(first.symbol);
     const kinds = parts.map((p) => p.distributionType ?? 'unknown');
     const special = kinds.includes('special');
     // Anything unusual in the total makes the total unusual.

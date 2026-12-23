@@ -1,4 +1,4 @@
-import { IsNumber, IsOptional, IsDateString, IsIn, Min } from 'class-validator';
+import { IsNumber, IsOptional, IsDateString, IsIn, IsPositive, Matches, Min } from 'class-validator';
 
 /**
  * A correction to one dated fill behind a position.
@@ -35,4 +35,21 @@ export class UpdateLotDto {
   @Min(0)
   @IsOptional()
   amount?: number;
+
+  // The same fill in its own currency, for a trade made outside the book's.
+  // Either one recalculates `amount`; see holdings/native-trade.ts.
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  amountNative?: number;
+
+  @IsNumber()
+  @IsPositive()
+  @IsOptional()
+  fxRateToBase?: number;
+
+  // Read only when ADDING a fill; an existing one keeps its currency.
+  @Matches(/^[A-Z]{3}$/, { message: 'tradeCurrency must be a three-letter currency code' })
+  @IsOptional()
+  tradeCurrency?: string;
 }

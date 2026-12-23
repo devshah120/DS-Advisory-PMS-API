@@ -41,6 +41,17 @@ export interface FxSpot {
   source: string;
 }
 
+/** One currency pair on a date, for the Add Position form and the audit fields. */
+export interface PairRate {
+  from: string;
+  to: string;
+  /** Units of `to` per one `from`. */
+  rate: number;
+  rateDate: string;
+  status: PriceStatus;
+  source: string;
+}
+
 const isoDay = (d: Date) => d.toISOString().slice(0, 10);
 
 @Injectable()
@@ -52,6 +63,15 @@ export class FxSpotService {
   /** The rate now: the live quote, else the last stored close (flagged stale). */
   latest(): Promise<FxSpot> {
     return this.rateOn(new Date());
+  }
+
+  /** Any pair, crossed through the dollar. Refuses rather than guessing a rate. */
+  async pair(from: string, to: string, date: Date): Promise<PairRate> {
+    const resolved = await this.prices.rateOn(from, to, date);
+    if (!resolved) {
+      throw new ServiceUnavailableException(`No ${from}/${to} rate is available on or before ${isoDay(date)}.`);
+    }
+    return { from, to, ...resolved, source: 'Yahoo Finance (spot)' };
   }
 
   /** The close on or before `date` (live for today). */

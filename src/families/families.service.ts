@@ -1,3 +1,4 @@
+import { livePriceInBook } from '../market/book-price';
 import {
   BadRequestException,
   ConflictException,
@@ -380,7 +381,10 @@ export class FamiliesService {
 
     // One quote per distinct symbol, shared by every account holding it — a
     // name held in four family accounts costs one lookup, not four.
-    const { prices: livePrice, unpriced } = await this.livePrices([...new Set(lots.map((l) => l.ticker))]);
+    const { prices: livePrice, unpriced } = await this.livePrices(
+      [...new Set(lots.map((l) => l.ticker))],
+      currencyForMarket(market),
+    );
 
     // --- merge by symbol ---
     const merged = new Map<
@@ -587,7 +591,10 @@ export class FamiliesService {
    * the caller falls back to the lot's stored price, so one unreachable ticker
    * never fails the whole household view.
    */
-  private async livePrices(tickers: string[]): Promise<{ prices: Map<string, number>; unpriced: Set<string> }> {
+  private async livePrices(
+    tickers: string[],
+    book: string,
+  ): Promise<{ prices: Map<string, number>; unpriced: Set<string> }> {
     const prices = new Map<string, number>();
     // Symbols the market definitely could not price (unknown, or no quote) —
     // the Needs Review set. A refused request (QuoteUnavailableError) is not
@@ -598,8 +605,8 @@ export class FamiliesService {
         try {
           // Stored tickers are fully qualified, so the book is read off the
           // symbol's own suffix rather than the family's.
-          const { currentPrice } = await this.market.lookup(ticker, marketForSymbol(ticker));
-          if (typeof currentPrice === 'number') prices.set(ticker, currentPrice);
+          const price = await livePriceInBook(this.market, ticker, book, marketForSymbol(ticker));
+          if (price !== undefined) prices.set(ticker, price);
           else unpriced.add(ticker);
         } catch (error) {
           if (!(error instanceof QuoteUnavailableError)) unpriced.add(ticker);

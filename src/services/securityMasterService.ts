@@ -1,3 +1,4 @@
+import { bookCurrencyOf, nativeCurrencyOf } from '../common/trade-currency';
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { Role } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
@@ -180,6 +181,8 @@ export class SecurityMasterService {
       pricingMode,
       manualPrice,
       ...(priceChanged ? { manualPriceSetAt: pricingMode === 'LIVE_MARKET' ? null : now } : {}),
+      // The dialog asks for the price in the currency of the book on screen.
+      ...(pricingMode === 'MANUAL_PRICE' ? { currency: nativeCurrencyOf(ticker, bookCurrencyOf(holding.client)) } : {}),
       isManualOverride: true,
       source: 'manual',
       reviewedAt: now,
@@ -585,7 +588,7 @@ export class SecurityMasterService {
     if (String(actor.role) === Role.VIEWER) throw new ForbiddenException('Client logins cannot edit securities');
     const rows = await this.prisma.holding.findMany({
       where: { ticker, client: clientWhere(actor) },
-      select: { company: true, sector: true, industry: true, country: true, exchange: true, quantity: true },
+      select: { company: true, sector: true, industry: true, country: true, exchange: true, quantity: true, client: { select: { market: true } } },
     });
     if (rows.length === 0) throw new NotFoundException(`No holding in ${ticker} in your book`);
     const holderCount = rows.filter((r) => Math.abs(r.quantity) > 1e-9).length;

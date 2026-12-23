@@ -4,8 +4,10 @@ import {
   IsEnum,
   IsNumber,
   IsOptional,
+  IsPositive,
   IsString,
   MaxLength,
+  Min,
 } from 'class-validator';
 import { IsNotFutureDate } from '../../common/not-future-date.validator';
 
@@ -63,6 +65,18 @@ export class UpdateTransactionDto {
   @IsNumber({}, { message: 'Amount must be a number' })
   @IsOptional()
   amount?: number;
+
+  // The same fill in its own currency, for a trade made outside the book's.
+  // Either one recalculates `amount`; see holdings/native-trade.ts.
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  amountNative?: number;
+
+  @IsNumber()
+  @IsPositive()
+  @IsOptional()
+  fxRateToBase?: number;
 
   @IsDateString({}, { message: 'A valid date is required' })
   @IsNotFutureDate()

@@ -81,6 +81,13 @@ export function restoredHolding(before: RowJson, after: RowJson, now: RowJson) {
     quantity: before.quantity as number,
     averageCost: before.averageCost as number,
     realizedPnL: before.realizedPnL as number,
+    // Written only where a native cost exists on either side of the import.
+    ...(before.averageCostNative != null || now.averageCostNative != null
+      ? {
+          averageCostNative: (before.averageCostNative ?? null) as number | null,
+          tradeCurrency: (before.tradeCurrency ?? null) as string | null,
+        }
+      : {}),
     ...value,
   };
 }

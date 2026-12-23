@@ -1,3 +1,4 @@
+import { livePriceInBook, nativeCurrency, spotRate } from '../market/book-price';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { MarketService, DailyClose, DayChange } from '../market/market.service';
@@ -107,10 +108,10 @@ export class DashboardService {
     // not positions: counting them would inflate numHoldings and let a
     // sold-out name sit in top holdings at $0.
     const open = stored.filter((h) => Math.abs(h.quantity) > 1e-9);
-    const holdings = await this.withLiveMarketValue(open);
+    const holdings = await this.withLiveMarketValue(open, currencyForMarket(market));
     const totalAUM = holdings.reduce((sum, h) => sum + h.marketValue, 0);
     const totalCash = cashAgg._sum.cashBalance ?? 0;
-    const dayChanges = await this.dayChangesForTickers(holdings.map((h) => h.ticker));
+    const dayChanges = await this.dayChangesForTickers(holdings.map((h) => h.ticker), currencyForMarket(market));
     const movers = this.dailyMovers(holdings, dayChanges);
 
     return {
@@ -152,6 +153,7 @@ export class DashboardService {
    */
   private async withLiveMarketValue<T extends { ticker: string; quantity: number; marketValue: number }>(
     holdings: T[],
+    book: string,
   ): Promise<T[]> {
     const tickers = [...new Set(holdings.map((h) => h.ticker))];
     const quotes = new Map<string, number>();
@@ -159,8 +161,8 @@ export class DashboardService {
     await Promise.all(
       tickers.map(async (ticker) => {
         try {
-          const { currentPrice } = await this.market.lookup(ticker);
-          if (typeof currentPrice === 'number') quotes.set(ticker, currentPrice);
+          const price = await livePriceInBook(this.market, ticker, book);
+          if (price !== undefined) quotes.set(ticker, price);
         } catch {
           // Keep the stored marketValue for this ticker.
         }
@@ -203,15 +205,26 @@ export class DashboardService {
       .sort((a, b) => b.marketValue - a.marketValue);
   }
 
-  /** Fetches the current session's move for every distinct ticker, once. */
-  private async dayChangesForTickers(tickers: string[]): Promise<Map<string, DayChange>> {
+  /**
+   * Fetches the current session's move for every distinct ticker, once.
+   *
+   * Prices come back in the book's currency, both ends at today's rate, so the
+   * percentage stays the security's own move and the values can be summed.
+   */
+  private async dayChangesForTickers(tickers: string[], book: string): Promise<Map<string, DayChange>> {
     const distinct = [...new Set(tickers)];
     const byTicker = new Map<string, DayChange>();
     await Promise.all(
       distinct.map(async (ticker) => {
         try {
           const change = await this.market.dayChange(ticker);
-          if (change) byTicker.set(ticker, change);
+          if (!change) return;
+          const native = await nativeCurrency(this.market, ticker);
+          const rate = await spotRate(this.market, native, book);
+          byTicker.set(
+            ticker,
+            rate === 1 ? change : { ...change, currentPrice: change.currentPrice * rate, priorClose: change.priorClose * rate },
+          );
         } catch {
           // A ticker we can't price is left out of the map, and dailyMovers
           // drops it rather than showing a fabricated 0%.

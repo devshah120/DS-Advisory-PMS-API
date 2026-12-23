@@ -1,3 +1,4 @@
+import { bookCurrencyOf } from '../common/trade-currency';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { Market } from '../common/market-scope';
@@ -283,11 +284,14 @@ export class PerformanceInsightsService {
     ]);
 
     const tickers = accounts.flatMap((a) => a.timeline.flatMap((day) => day.map((p) => p.ticker)));
+    // One book by construction: a household counts its home-book members only.
+    const owner = members[0] && (await this.prisma.client.findUnique({ where: { id: members[0].id }, select: { market: true } }));
     const closes = await this.prices.closeSeries(
       tickers,
       from,
       to,
       dates.slice(0, -1).map((d) => d.toISOString().slice(0, 10)),
+      bookCurrencyOf(owner),
     );
 
     const last = dates.length - 1;

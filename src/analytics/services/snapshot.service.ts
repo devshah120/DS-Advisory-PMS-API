@@ -1,3 +1,5 @@
+import { bookCurrencyOf } from '../../common/trade-currency';
+import { livePriceInBook } from '../../market/book-price';
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { MarketService } from '../../market/market.service';
@@ -72,17 +74,18 @@ export class SnapshotService {
   /**
    * Live quote per distinct ticker held anywhere in `holdings`. A ticker whose
    * quote fails to resolve is simply absent from the map, and `toPosition`
-   * falls back to the holding's stored `currentPrice` for it.
+   * falls back to the holding's stored `currentPrice` for it. Prices are in
+   * `book`, the currency the mandate is kept in.
    */
-  private async liveQuotes(holdings: Array<{ ticker: string }>): Promise<Map<string, number>> {
+  private async liveQuotes(holdings: Array<{ ticker: string }>, book: string): Promise<Map<string, number>> {
     const tickers = [...new Set(holdings.map((h) => h.ticker))];
     const quotes = new Map<string, number>();
 
     await Promise.all(
       tickers.map(async (ticker) => {
         try {
-          const { currentPrice } = await this.market.lookup(ticker);
-          if (typeof currentPrice === 'number') quotes.set(ticker, currentPrice);
+          const price = await livePriceInBook(this.market, ticker, book);
+          if (price !== undefined) quotes.set(ticker, price);
         } catch (error) {
           this.logger.warn(`Live price lookup failed for ${ticker}: ${(error as Error).message}`);
         }
@@ -104,7 +107,7 @@ export class SnapshotService {
 
     const profiles = await this.profiles();
     const open = client.holdings.filter((h) => h.quantity !== 0); // closed positions are not exposures
-    const quotes = await this.liveQuotes(open);
+    const quotes = await this.liveQuotes(open, bookCurrencyOf(client));
 
     return {
       clientId: client.id,
@@ -146,8 +149,16 @@ export class SnapshotService {
     });
 
     const profiles = await this.profiles();
-    const allOpen = clients.flatMap((c) => c.holdings.filter((h) => h.quantity !== 0));
-    const quotes = await this.liveQuotes(allOpen);
+    // One price map per book: a yen stock held in both is two prices.
+    const books = [...new Set(clients.map(bookCurrencyOf))];
+    const quotes = new Map(
+      await Promise.all(
+        books.map(async (book) => {
+          const held = clients.filter((c) => bookCurrencyOf(c) === book).flatMap((c) => c.holdings);
+          return [book, await this.liveQuotes(held.filter((h) => h.quantity !== 0), book)] as const;
+        }),
+      ),
+    );
 
     return clients.map((c) => ({
       clientId: c.id,
@@ -157,7 +168,7 @@ export class SnapshotService {
       cash: c.cashBalance,
       positions: c.holdings
         .filter((h) => h.quantity !== 0)
-        .map((h) => this.toPosition(h, profiles, quotes)),
+        .map((h) => this.toPosition(h, profiles, quotes.get(bookCurrencyOf(c))!)),
     }));
   }
 

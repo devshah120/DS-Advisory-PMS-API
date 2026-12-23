@@ -27,6 +27,9 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { MarketService, QuoteUnavailableError } from '../market/market.service';
+import { bookKey, livePriceInBook } from '../market/book-price';
+import { bookCurrencyOf } from '../common/trade-currency';
+import { NativeColumns, editNativeTrade, nativeTrade } from './native-trade';
 import { MISCELLANEOUS, isUnclassified } from '../common/sectors';
 import { PortfolioReconstructionService } from '../portfolio-reconstruction/portfolio-reconstruction.service';
 import { HoldingsAsOf, buildHoldingsAsOf } from '../portfolio-reconstruction/holdings-as-of';
@@ -244,12 +247,13 @@ export class HoldingsService {
    * persisted into it. NotFound (not Forbidden) for the usual reason — see
    * common/ownership-scope.ts.
    */
-  private async assertOwnsClient(clientId: string, actor: Actor) {
+  private async assertOwnsClient(clientId: string, actor: Actor): Promise<{ book: string }> {
     const client = await this.prisma.client.findUnique({
       where: { id: clientId },
-      select: { id: true, ownerId: true },
+      select: { id: true, ownerId: true, market: true },
     });
     assertCanAccessClient(actor, client);
+    return { book: bookCurrencyOf(client) };
   }
 
   /**
@@ -260,22 +264,28 @@ export class HoldingsService {
    * failed quote just falls back to the last stored price rather than failing
    * the whole list.
    */
-  private async withLivePrices<T extends { ticker: string; quantity: number; averageCost: number; currentPrice: number; company: string; sector: string; industry: string }>(
+  private async withLivePrices<T extends { ticker: string; quantity: number; averageCost: number; currentPrice: number; company: string; sector: string; industry: string; client?: { market?: unknown } }>(
     holdings: T[],
+    /** The mandate's currency, for rows read without their client. */
+    clientBook?: string,
   ): Promise<Array<T & SecurityFlags>> {
     const tickers = [...new Set(holdings.map((h) => h.ticker))];
+    // Priced per book as well as per symbol: the stored cost is in the book's
+    // currency, so the price it is compared with has to be too.
+    const bookOf = (h: T) => clientBook ?? bookCurrencyOf(h.client ?? { market: marketForSymbol(h.ticker) });
+    const wanted = new Map(holdings.map((h) => [bookKey(h.ticker, bookOf(h)), { ticker: h.ticker, book: bookOf(h) }]));
     const quotes = new Map<string, number>();
     const failed = new Set<string>();
 
     await Promise.all(
-      tickers.map(async (ticker) => {
+      [...wanted].map(async ([key, { ticker, book }]) => {
         try {
           // Stored tickers are fully qualified, so the book is read off the
           // symbol's own suffix — no caller-supplied hint is needed here. A
           // MANUAL_PRICE / PAR_FIXED security is answered by the master here
           // (MarketService.lookup), so a price of 0 reaches the row like any quote.
-          const { currentPrice } = await this.market.lookup(ticker, marketForSymbol(ticker));
-          if (typeof currentPrice === 'number' && Number.isFinite(currentPrice)) quotes.set(ticker, currentPrice);
+          const price = await livePriceInBook(this.market, ticker, book, marketForSymbol(ticker));
+          if (price !== undefined) quotes.set(key, price);
           else failed.add(ticker);
         } catch (error) {
           // Only a definite "no such symbol" marks the row. Yahoo refusing this
@@ -312,7 +322,7 @@ export class HoldingsService {
       // A person's name and sector outrank the row's cached copy — including
       // on another manager's rows, which the save did not mirror onto.
       const named = m?.isManualOverride ? { company: m.company, sector: m.sector, industry: m.industry } : {};
-      const livePrice = quotes.get(h.ticker);
+      const livePrice = quotes.get(bookKey(h.ticker, bookOf(h)));
       if (livePrice == null) return { ...h, ...named, ...flags };
       return {
         ...h,
@@ -350,15 +360,26 @@ export class HoldingsService {
       clientId,
       marketValue: _ignored,
       date: tradeDate,
-      amountInvested,
+      amountInvested: baseAmount,
       reference,
-      ...data
+      tradeCurrency,
+      amountNative,
+      fxRateToBase,
+      ...rest
     } = createHoldingDto;
-    const { ticker, quantity, averageCost, currentPrice } = data;
 
     // The mandate is named in the payload, so prove the caller owns it before
     // writing a position (and its paired transaction) into that book.
-    await this.assertOwnsClient(clientId, actor);
+    const { book } = await this.assertOwnsClient(clientId, actor);
+
+    // A trade in another currency: its cost in the book's own is worked out
+    // here from the native amount and the trade-date rate, never taken from
+    // the caller, so the ledger's three figures always multiply out.
+    const native = nativeTrade({ tradeCurrency, amountNative, fxRateToBase }, rest.quantity, book);
+    const amountInvested = native?.amount ?? baseAmount;
+    const data =
+      native && rest.quantity > 0 ? { ...rest, averageCost: native.amount / rest.quantity } : rest;
+    const { ticker, quantity, averageCost, currentPrice } = data;
 
     // Every trade path (Add Position, bulk import, contract notes) lands here,
     // so this one check keeps them all out of a booked demerger's window.
@@ -409,6 +430,9 @@ export class HoldingsService {
         data: {
           ...classified,
           ...derive(quantity, averageCost, currentPrice),
+          ...(native
+            ? { tradeCurrency: native.columns.tradeCurrency, averageCostNative: native.columns.priceNative }
+            : {}),
           client: { connect: { id: clientId } },
         },
       });
@@ -421,6 +445,7 @@ export class HoldingsService {
         tradeDate,
         amountInvested,
         reference,
+        native: native?.columns,
       }, db);
     }
 
@@ -463,6 +488,23 @@ export class HoldingsService {
     // Closing the position out entirely resets the basis rather than leaving a stale one.
     if (newQuantity === 0) newAverageCost = 0;
 
+    // The native cost follows the same average-cost rule, but only while every
+    // lot in it is known in one currency. Otherwise it is unknown, and says so.
+    const nativeCost: { tradeCurrency?: string; averageCostNative?: number | null } = {};
+    if (newQuantity === 0) {
+      if (existing.averageCostNative != null) nativeCost.averageCostNative = null;
+    } else if (quantity > 0 && (native || existing.averageCostNative != null)) {
+      const heldNative =
+        existing.quantity <= CLOSED_POSITION_EPSILON
+          ? 0
+          : existing.averageCostNative != null && existing.tradeCurrency === native?.columns.tradeCurrency
+            ? existing.averageCostNative * existing.quantity
+            : null;
+      nativeCost.averageCostNative =
+        native && heldNative !== null ? (heldNative + native.columns.amountNative) / newQuantity : null;
+      if (native) nativeCost.tradeCurrency = native.columns.tradeCurrency;
+    }
+
     const updated = await db.holding.update({
       where: { id: existing.id },
       data: {
@@ -472,6 +514,7 @@ export class HoldingsService {
         currentPrice,
         realizedPnL,
         ...derive(newQuantity, newAverageCost, currentPrice),
+        ...nativeCost,
       },
     });
 
@@ -484,6 +527,7 @@ export class HoldingsService {
       tradeDate,
       amountInvested,
       reference,
+      native: native?.columns,
     }, db);
   }
 
@@ -508,6 +552,7 @@ export class HoldingsService {
       tradeDate?: string;
       amountInvested?: number;
       reference?: string;
+      native?: NativeColumns;
     },
     db: Prisma.TransactionClient,
   ): Promise<T> {
@@ -537,6 +582,7 @@ export class HoldingsService {
           date: trade.tradeDate ? new Date(trade.tradeDate) : new Date(),
           description: `${isSell ? 'Sell' : 'Buy'} ${absQuantity} ${trade.ticker}`,
           reference: trade.reference,
+          ...(trade.native ?? {}),
         },
       });
     } catch (error) {
@@ -583,7 +629,12 @@ export class HoldingsService {
     const holdings = await this.prisma.holding.findMany({
       where: { clientId, ...relatedClientWhere(actor) },
     });
-    return this.withLivePrices(openOnly(holdings));
+    return this.withLivePrices(openOnly(holdings), await this.bookOf(clientId));
+  }
+
+  /** The currency a client's costs and valuations are kept in. Callers scope ownership themselves. */
+  private async bookOf(clientId: string): Promise<string> {
+    return bookCurrencyOf(await this.prisma.client.findUnique({ where: { id: clientId }, select: { market: true } }));
   }
 
   findOne(id: string, actor: Actor) {
@@ -691,7 +742,8 @@ export class HoldingsService {
 
     const side = dto.side ?? (lot.type as 'BUY' | 'SELL');
     const quantity = dto.quantity ?? Math.abs(lot.quantity ?? 0);
-    const amount = dto.amount ?? Math.abs(lot.amount ?? 0);
+    const native = editNativeTrade(lot, { ...dto, quantity });
+    const amount = native?.amount ?? dto.amount ?? Math.abs(lot.amount ?? 0);
 
     if (quantity <= 0) {
       throw new BadRequestException('Quantity must be greater than zero');
@@ -708,6 +760,7 @@ export class HoldingsService {
         quantity,
         price,
         amount,
+        ...(native ?? {}),
         date: dto.date ? new Date(dto.date) : lot.date,
         description: `${side === 'SELL' ? 'Sell' : 'Buy'} ${quantity} ${holding.ticker}`,
       },
@@ -787,11 +840,11 @@ export class HoldingsService {
 
     const side = dto.side ?? 'BUY';
     const quantity = dto.quantity ?? 0;
-    const amount = dto.amount ?? 0;
-
     if (quantity <= 0) {
       throw new BadRequestException('Quantity must be greater than zero');
     }
+    const native = nativeTrade(dto, quantity, await this.bookOf(holding.clientId));
+    const amount = native?.amount ?? dto.amount ?? 0;
 
     await assertLedgerWritesAllowed(this.prisma, [
       { ticker: holding.ticker, type: side, date: dto.date ? new Date(dto.date) : new Date() },
@@ -805,6 +858,7 @@ export class HoldingsService {
         quantity,
         price: amount / quantity,
         amount,
+        ...(native?.columns ?? {}),
         date: dto.date ? new Date(dto.date) : new Date(),
         description: `${side === 'SELL' ? 'Sell' : 'Buy'} ${quantity} ${holding.ticker}`,
       },
@@ -840,7 +894,7 @@ export class HoldingsService {
       orderBy: { date: 'asc' },
     });
 
-    const { quantity, costBasis, realizedPnL } = replayLots(lots);
+    const { quantity, costBasis, realizedPnL, costBasisNative } = replayLots(lots);
 
     const averageCost = quantity > 0 ? costBasis / quantity : 0;
     const current = await this.prisma.holding.findUnique({ where: { id: holdingId } });
@@ -853,6 +907,14 @@ export class HoldingsService {
         averageCost,
         realizedPnL,
         ...derive(quantity, averageCost, currentPrice),
+        ...(costBasisNative !== undefined
+          ? {
+              averageCostNative: costBasisNative / quantity,
+              tradeCurrency: lots.find((l) => l.tradeCurrency)?.tradeCurrency,
+            }
+          : current?.averageCostNative != null
+            ? { averageCostNative: null }
+            : {}),
       },
     });
   }
@@ -876,7 +938,7 @@ export class HoldingsService {
     const stored = await this.prisma.holding.findMany({
       where: { clientId, ...relatedClientWhere(actor) },
     });
-    const holdings = await this.withLivePrices(openOnly(stored));
+    const holdings = await this.withLivePrices(openOnly(stored), await this.bookOf(clientId));
 
     const sectors = holdings.reduce((acc: Record<string, { value: number; holdings: number }>, h: any) => {
       if (!acc[h.sector]) {
@@ -1250,8 +1312,12 @@ export class HoldingsService {
       theme: string;
       currentPrice: number;
     }> = {};
+    let markPrice: number | undefined;
     try {
       looked = await this.market.lookup(ticker, market);
+      // The file's amount is what left the account, so it is in the book's
+      // currency; the quote may not be, and has to be converted to match.
+      markPrice = await livePriceInBook(this.market, ticker, currencyForMarket(market), market);
     } catch (error) {
       this.logger.warn(`Import lookup failed for ${ticker}: ${(error as Error).message}`);
     }
@@ -1263,7 +1329,7 @@ export class HoldingsService {
       quantity: side === 'SELL' ? -quantity : quantity,
       averageCost: tradePrice,
       // A sell realises against the price it was sold at; a buy marks to market.
-      currentPrice: side === 'SELL' ? tradePrice : looked.currentPrice ?? tradePrice,
+      currentPrice: side === 'SELL' ? tradePrice : markPrice ?? tradePrice,
       company: looked.company ?? ticker,
       sector: looked.sector,
       industry: looked.industry,

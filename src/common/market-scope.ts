@@ -15,6 +15,7 @@
  */
 
 import { isMutualFundSymbol } from './asset-class';
+import { FOREIGN_SUFFIX_CURRENCY, exchangeSuffixOf } from './exchange-suffix';
 
 export type Market = 'US' | 'INDIA';
 
@@ -210,6 +211,8 @@ export function normalizeSymbol(rawTicker: string, market: Market): string {
   const def = MARKETS[market];
   if (!def.defaultSuffix) return ticker;
   if (def.suffixes.some((suffix) => ticker.endsWith(suffix))) return ticker;
+  // '7203.T' names its own exchange; '7203.T.NS' is nothing at all.
+  if (exchangeSuffixOf(ticker) in FOREIGN_SUFFIX_CURRENCY) return ticker;
 
   return `${ticker}${def.defaultSuffix}`;
 }

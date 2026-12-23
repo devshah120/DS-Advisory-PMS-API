@@ -1,4 +1,4 @@
-import { IsString, IsNumber, IsOptional, IsDateString, MaxLength } from 'class-validator';
+import { IsString, IsNumber, IsOptional, IsDateString, IsPositive, Matches, MaxLength } from 'class-validator';
 
 export class CreateHoldingDto {
   @IsString()
@@ -54,6 +54,24 @@ export class CreateHoldingDto {
   @IsNumber()
   @IsOptional()
   amountInvested?: number;
+
+  // A trade in a currency other than the client's book. All three travel
+  // together, and `amountInvested`/`averageCost` are then calculated from them
+  // (holdings/native-trade.ts). `currentPrice` is in the book's currency always.
+  @IsOptional()
+  @Matches(/^[A-Z]{3}$/, { message: 'tradeCurrency must be a three-letter currency code' })
+  tradeCurrency?: string;
+
+  @IsOptional()
+  @IsNumber()
+  @IsPositive()
+  amountNative?: number;
+
+  // Book currency per ONE unit of tradeCurrency, on the trade date.
+  @IsOptional()
+  @IsNumber()
+  @IsPositive()
+  fxRateToBase?: number;
 
   // Stamped on the ledger row. A contract-note import sets it to the trade's
   // identity in the statement so the same statement can't be booked twice.

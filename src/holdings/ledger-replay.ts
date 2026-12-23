@@ -60,6 +60,12 @@ export interface ReplayedPosition {
   quantity: number;
   costBasis: number;
   realizedPnL: number;
+  /**
+   * The cost basis in the currency the position trades in. Undefined when any
+   * buy behind it carries no native amount, which is every position in the
+   * book's own currency.
+   */
+  costBasisNative?: number;
 }
 
 /**
@@ -78,11 +84,19 @@ export function replayLots(
     amount: number | null;
     date?: Date;
     costBasis?: number | null;
+    amountNative?: number | null;
   }>,
 ): ReplayedPosition {
   let quantity = 0;
   let costBasis = 0;
   let realizedPnL = 0;
+  let native: number | undefined = 0;
+  /** Native cost leaves in proportion to the shares that do, as base cost does. */
+  const release = (out: number) => {
+    if (native !== undefined && quantity > 0) native -= (native / quantity) * out;
+  };
+  /** A position closed out and bought again starts a fresh basis. */
+  const reopened = () => Math.abs(quantity) < CLOSED_POSITION_EPSILON;
 
   // Callers pass rows date-ordered; a demerger's same-instant rows still need
   // their closing row first. Stable, so every other row keeps its place.
@@ -97,11 +111,13 @@ export function replayLots(
         // A lot arriving with its own apportioned cost. No cash, no gain.
         quantity += delta;
         costBasis += Math.abs(lot.costBasis ?? 0);
+        native = undefined;
       } else if (delta < 0) {
         // The parent's lots leaving: their share of the running basis goes with
         // them, and nothing is realised, because nothing was sold.
         const out = Math.min(-delta, quantity);
         const averageCost = quantity > 0 ? costBasis / quantity : 0;
+        release(out);
         quantity -= out;
         costBasis -= averageCost * out;
       }
@@ -120,6 +136,8 @@ export function replayLots(
     if (size === 0) continue;
 
     if (lot.type === 'BUY') {
+      const held = reopened() ? 0 : native;
+      native = held === undefined || lot.amountNative == null ? undefined : held + Math.abs(lot.amountNative);
       quantity += size;
       costBasis += amount;
     } else if (lot.type === 'SELL') {
@@ -129,6 +147,7 @@ export function replayLots(
       const sold = Math.min(size, quantity);
       const averageCost = quantity > 0 ? costBasis / quantity : 0;
       realizedPnL += amount - averageCost * sold;
+      release(sold);
       quantity -= sold;
       costBasis -= averageCost * sold;
     }
@@ -142,7 +161,7 @@ export function replayLots(
     costBasis = 0;
   }
 
-  return { quantity, costBasis, realizedPnL };
+  return { quantity, costBasis, realizedPnL, ...(native && quantity > 0 ? { costBasisNative: native } : {}) };
 }
 
 /** IST is UTC+5:30 with no DST — see istDay(). */

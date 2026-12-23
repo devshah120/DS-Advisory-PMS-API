@@ -1,3 +1,4 @@
+import { bookCurrencyOf } from '../common/trade-currency';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { BaselineService } from '../legacy-baseline/baseline.service';
@@ -299,6 +300,7 @@ export class PortfolioReconstructionService {
     const closes = await this.prices.resolveCloses(
       open.filter((p) => !unlisted.has(p.ticker)).map((p) => p.ticker),
       asOfDate,
+      bookCurrencyOf(client),
     );
     const profiles = await this.profiles(clientId);
 

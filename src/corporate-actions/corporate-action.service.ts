@@ -25,6 +25,7 @@
  * 4. PROVENANCE (PART 5/47). No action is created without a source, and merged
  *    reports accumulate sources rather than overwriting them.
  */
+import { restateNativeCost } from '../holdings/native-trade';
 import {
   BadRequestException,
   Injectable,
@@ -984,6 +985,7 @@ export class CorporateActionService {
                 data: {
                   quantity: update.quantity,
                   averageCost: update.averageCost,
+                  ...restateNativeCost(held, update.averageCost),
                   marketValue: update.marketValue,
                   unrealizedPnL: normalize(update.marketValue - update.quantity * update.averageCost),
                   ...(update.realizedPnL ? { realizedPnL: normalize((held?.realizedPnL ?? 0) + update.realizedPnL) } : {}),
@@ -1221,11 +1223,13 @@ export class CorporateActionService {
           const parent = replayPosition(parentRows);
           const holdingNow = await tx.holding.findFirst({ where: { clientId, ticker: parentAfter } });
           if (holdingNow) {
+            const averageCost = parent.quantity > 0 ? normalize(parent.costBasis / parent.quantity) : 0;
             await tx.holding.update({
               where: { id: holdingNow.id },
               data: {
                 quantity: parent.quantity,
-                averageCost: parent.quantity > 0 ? normalize(parent.costBasis / parent.quantity) : 0,
+                averageCost,
+                ...restateNativeCost(holdingNow, averageCost),
                 marketValue: normalize(parent.quantity * holdingNow.currentPrice),
                 ...(renamed ? { ticker: terms.parentSymbol, company: action.company ?? holdingNow.company } : {}),
               },
@@ -1337,6 +1341,8 @@ export class CorporateActionService {
       data: {
         quantity: combinedQuantity,
         averageCost: combinedQuantity > 0 ? normalize(combinedCost / combinedQuantity) : 0,
+        // The incoming shares have no native cost, so the blend has none either.
+        ...(existing.averageCostNative != null ? { averageCostNative: null } : {}),
         marketValue: normalize(combinedQuantity * existing.currentPrice),
       },
     });

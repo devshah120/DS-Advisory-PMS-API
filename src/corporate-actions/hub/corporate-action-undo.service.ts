@@ -6,6 +6,7 @@
  * on top since. A demerger also moves symbols between holdings and keeps its
  * own exact inverse (CorporateActionService.rollback).
  */
+import { restateNativeCost } from '../../holdings/native-trade';
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import type { CorporateAction, CorporateActionLedger, Prisma } from '@prisma/client';
 import { Actor } from '../../common/ownership-scope';
@@ -141,7 +142,7 @@ export class CorporateActionUndoService {
       const marketValue = normalize(line.quantityBefore * holding.currentPrice);
       await db.holding.update({
         where: { id: holding.id },
-        data: { quantity: line.quantityBefore, averageCost: line.averageCostBefore, marketValue, unrealizedPnL: normalize(marketValue - line.quantityBefore * line.averageCostBefore) },
+        data: { quantity: line.quantityBefore, averageCost: line.averageCostBefore, ...restateNativeCost(holding, line.averageCostBefore), marketValue, unrealizedPnL: normalize(marketValue - line.quantityBefore * line.averageCostBefore) },
       });
     }
     return (await db.transaction.deleteMany({ where: { id: { in: line.transactionIds } } })).count;

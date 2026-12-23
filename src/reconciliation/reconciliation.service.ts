@@ -1,3 +1,4 @@
+import { livePriceInBook } from '../market/book-price';
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { HoldingsService } from '../holdings/holdings.service';
@@ -256,7 +257,8 @@ export class ReconciliationService {
     // still books the shares; the position is then classified later.
     let profile: Awaited<ReturnType<MarketService['lookup']>> | undefined;
     try {
-      profile = await this.market.lookup(ticker, market);
+      const hit = await this.market.lookup(ticker, market);
+      profile = { ...hit, currentPrice: await livePriceInBook(this.market, ticker, currencyForMarket(market), market) };
     } catch (error) {
       this.logger.warn(`Adjustment lookup failed for ${ticker}: ${(error as Error).message}`);
     }
@@ -312,7 +314,8 @@ export class ReconciliationService {
         const symbol = symbols[next++];
         try {
           const hit = await this.market.lookup(symbol, market);
-          out[symbol] = { price: hit.currentPrice ?? null, company: hit.company };
+          const price = await livePriceInBook(this.market, symbol, currencyForMarket(market), market);
+          out[symbol] = { price: price ?? null, company: hit.company };
         } catch {
           // Unknown to Yahoo: the row still reconciles, it just has no value impact.
         }

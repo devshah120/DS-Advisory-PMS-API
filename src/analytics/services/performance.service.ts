@@ -1,3 +1,4 @@
+import { bookCurrencyOf } from '../../common/trade-currency';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { SnapshotService } from './snapshot.service';
@@ -174,7 +175,7 @@ export class PerformanceService {
 
     const ledgerForFlows =
       method === 'TRANSACTIONAL'
-        ? await this.rebaseToJun30(snap, ledger, bulkImport)
+        ? await this.rebaseToJun30(snap, ledger, bulkImport, bookCurrencyOf(client))
         : ledger;
 
     /**
@@ -202,7 +203,7 @@ export class PerformanceService {
      */
     const positionsForGains =
       method === 'TRANSACTIONAL'
-        ? await this.rebasePositionCosts(snap, ledger, bulkImport)
+        ? await this.rebasePositionCosts(snap, ledger, bulkImport, bookCurrencyOf(client))
         : snap.positions;
 
     // ── Values ────────────────────────────────────────────────────────────────
@@ -776,8 +777,8 @@ export class PerformanceService {
    * value with, so the since-inception and period figures stand on the same
    * base.
    */
-  private async jun30Closes(tickers: string[]): Promise<Map<string, number>> {
-    return this.prices.closesOn(tickers, JUN30_REBASE_DATE);
+  private async jun30Closes(tickers: string[], book: string): Promise<Map<string, number>> {
+    return this.prices.closesOn(tickers, JUN30_REBASE_DATE, book);
   }
 
   /**
@@ -791,10 +792,11 @@ export class PerformanceService {
     snap: Awaited<ReturnType<SnapshotService['forClient']>>,
     ledger: LedgerRow[],
     bulkImport: boolean,
+    book: string,
   ): Promise<LedgerRow[]> {
     const currentQuantity = new Map(snap.positions.map((p) => [p.ticker, p.quantity]));
     const held = jun30Quantities(ledger, currentQuantity, bulkImport);
-    const closeOf = await this.jun30Closes([...held.keys()]);
+    const closeOf = await this.jun30Closes([...held.keys()], book);
     return rebaseLedgerToJun30(ledger, closeOf, currentQuantity, bulkImport) as LedgerRow[];
   }
 
@@ -830,10 +832,11 @@ export class PerformanceService {
     snap: Awaited<ReturnType<SnapshotService['forClient']>>,
     ledger: LedgerRow[],
     bulkImport: boolean,
+    book: string,
   ): Promise<Awaited<ReturnType<SnapshotService['forClient']>>['positions']> {
     const currentQuantity = new Map(snap.positions.map((p) => [p.ticker, p.quantity]));
     const jun30 = jun30Quantities(ledger, currentQuantity, bulkImport);
-    const closeOf = await this.jun30Closes([...jun30.keys()]);
+    const closeOf = await this.jun30Closes([...jun30.keys()], book);
     const realCostAddedSince = this.realCostAddedSinceJun30(ledger, bulkImport);
     // Positions a demerger created or re-based (HEGAM, HEGRAPHITE out of HEG):
     // their 30-June cost is their share of the parent's 30-June value.

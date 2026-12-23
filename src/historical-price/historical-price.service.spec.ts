@@ -352,3 +352,29 @@ describe('MarketService.history for NSE Emerge (SME) symbols', () => {
     expect(urls).toHaveLength(1);
   });
 });
+
+describe('HistoricalPriceService in a book currency', () => {
+  const bars: Bar[] = [
+    { symbol: '7203.T', date: d('2026-09-30'), close: 3000, adjClose: 3000, source: 'yahoo-close' },
+    { symbol: 'USDJPY=X', date: d('2026-09-30'), close: 150, adjClose: 150, source: 'yahoo-close' },
+    { symbol: 'AAPL', date: d('2026-09-30'), close: 200, adjClose: 200, source: 'yahoo-close' },
+  ];
+  const market = (currency: string) =>
+    ({ ...fakeMarket(new Error('offline')), currencyOf: jest.fn(async () => currency) }) as unknown as MarketService;
+
+  it("converts a past close at that day's rate", async () => {
+    const svc = new HistoricalPriceService(fakePrisma(bars).prisma, market('JPY'));
+    expect(await svc.closeOn('7203.T', d('2026-09-30'), 'USD')).toBe(20);
+    expect(await svc.closeOn('AAPL', d('2026-09-30'), 'USD')).toBe(200);
+  });
+
+  it('gives the native close when no book is named', async () => {
+    const svc = new HistoricalPriceService(fakePrisma(bars).prisma, market('JPY'));
+    expect(await svc.closeOn('7203.T', d('2026-09-30'))).toBe(3000);
+  });
+
+  it('leaves the security unpriced when the rate is missing', async () => {
+    const svc = new HistoricalPriceService(fakePrisma(bars.filter((b) => b.symbol !== 'USDJPY=X')).prisma, market('JPY'));
+    expect(await svc.closeOn('7203.T', d('2026-09-30'), 'USD')).toBeNull();
+  });
+});

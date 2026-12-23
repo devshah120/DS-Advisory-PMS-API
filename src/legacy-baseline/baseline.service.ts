@@ -1,3 +1,4 @@
+import { bookCurrencyOf } from '../common/trade-currency';
 import { ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { HistoricalPriceService } from '../historical-price/historical-price.service';
@@ -161,7 +162,7 @@ export class BaselineService {
 
     const holdings = await Promise.all(
       atBaseline.map(async (h) => {
-        const close = await this.prices.closeOn(h.ticker, baselineDate);
+        const close = await this.prices.closeOn(h.ticker, baselineDate, bookCurrencyOf(client));
         const price = close ?? h.averageCost;
         return {
           ticker: h.ticker,

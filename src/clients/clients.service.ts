@@ -1,3 +1,5 @@
+import { bookCurrencyOf } from '../common/trade-currency';
+import { bookKey, livePriceInBook } from '../market/book-price';
 import {
   BadRequestException,
   ConflictException,
@@ -117,6 +119,7 @@ function deriveMetrics(
     transactions: Array<{ type: string; amount: number; date: Date; ticker: string | null; quantity: number | null }>;
     baseline?: { baselineDate: Date } | null;
   },
+  /** In this client's book currency, as is `livePrice`. */
   jun30Close: Map<string, number>,
   /** ticker → live price; falls back to the holding's stored currentPrice when absent. */
   livePrice: Map<string, number>,
@@ -458,9 +461,9 @@ export class ClientsService {
       this.prisma.client.count({ where }),
     ]);
 
-    // Distinct tickers held across this page, resolved once and shared by every
-    // client's deriveMetrics.
-    const tickers = [...new Set(clients.flatMap((c) => c.holdings.map((h) => h.ticker)))];
+    // Distinct tickers held across this page, resolved once per book and shared
+    // by every client's deriveMetrics.
+    const books = [...new Set(clients.map(bookCurrencyOf))];
 
     // 30-June-2026 closes (the rebasing cost basis) and today's LIVE quotes (the
     // terminal value) — both keyed by ledger ticker. Live quotes make the list's
@@ -473,25 +476,33 @@ export class ClientsService {
     // close from the same resolver the Performance page uses — never the
     // split-adjusted `PriceBar.adjClose`, which undervalues a 30-June share
     // count for anything that has split or issued a bonus since.
-    const jun30Tickers = [
-      ...new Set(
-        clients.flatMap((c) => {
-          const { currentQuantity, bulkImport } = rebaseInputs(c);
-          return [...jun30Quantities(c.transactions, currentQuantity, bulkImport).keys()];
-        }),
-      ),
-    ];
-    const jun30Close = await this.prices.closesOn(jun30Tickers, JUN30_REBASE_DATE);
+    const jun30Close = new Map<string, Map<string, number>>();
+    for (const book of books) {
+      const jun30Tickers = new Set(
+        clients
+          .filter((c) => bookCurrencyOf(c) === book)
+          .flatMap((c) => {
+            const { currentQuantity, bulkImport } = rebaseInputs(c);
+            return [...jun30Quantities(c.transactions, currentQuantity, bulkImport).keys()];
+          }),
+      );
+      jun30Close.set(book, await this.prices.closesOn([...jun30Tickers], JUN30_REBASE_DATE, book));
+    }
 
     // Stored tickers are already fully qualified ('RELIANCE.NS'), so the market
     // is read off the symbol itself rather than the client's — a lookup here
     // needs no hint and stays correct even for a mixed page of both books.
-    const livePrice = new Map<string, number>();
+    const livePrice = new Map(books.map((book) => [book, new Map<string, number>()]));
+    const held = new Map(
+      clients.flatMap((c) =>
+        c.holdings.map((h) => [bookKey(h.ticker, bookCurrencyOf(c)), { ticker: h.ticker, book: bookCurrencyOf(c) }] as const),
+      ),
+    );
     await Promise.all(
-      tickers.map(async (ticker) => {
+      [...held.values()].map(async ({ ticker, book }) => {
         try {
-          const { currentPrice } = await this.market.lookup(ticker, marketForSymbol(ticker));
-          if (typeof currentPrice === 'number') livePrice.set(ticker, currentPrice);
+          const price = await livePriceInBook(this.market, ticker, book, marketForSymbol(ticker));
+          if (price !== undefined) livePrice.get(book)!.set(ticker, price);
         } catch {
           // Absent → deriveMetrics falls back to the holding's stored currentPrice.
         }
@@ -506,7 +517,7 @@ export class ClientsService {
       // of the list's response shape.
       data: clients.map(({ baseline, ...c }) => ({
         ...serialize(c),
-        ...deriveMetrics({ ...c, baseline }, jun30Close, livePrice),
+        ...deriveMetrics({ ...c, baseline }, jun30Close.get(bookCurrencyOf(c))!, livePrice.get(bookCurrencyOf(c))!),
       })),
       total,
       page: Math.floor(skip / take) + 1,

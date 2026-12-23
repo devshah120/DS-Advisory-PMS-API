@@ -16,6 +16,7 @@ import {
   marketForSymbol,
   normalizeSymbol,
 } from '../common/market-scope';
+import { isForeignListing, nativeCurrencyOf, parseQuoteCurrency } from '../common/trade-currency';
 
 /**
  * Yahoo could not be asked: a 429, a 5xx, a timeout. Not the same as "Yahoo
@@ -34,6 +35,14 @@ export interface LookupResult extends SymbolProfile {
    * 'manual': the price is one a person fixed in the security master.
    */
   source: 'yahoo' | 'fallback' | 'amfi' | 'manual';
+  /**
+   * True when `currency` is the provider's own answer; false when it was
+   * inferred from the exchange, which the Add Position form lets a person
+   * correct.
+   */
+  currencyConfirmed: boolean;
+  /** Set when the price was rescaled from a minor unit (pence to pounds). */
+  priceNote?: string;
   /** Which book this symbol trades in, derived from its suffix. */
   market: Market;
   /** The ticker without its exchange suffix — 'RELIANCE.NS' reads as 'RELIANCE'. */
@@ -212,6 +221,12 @@ export class MarketService {
    */
   private readonly overrides: MasterOverrideStore | null;
 
+  /**
+   * The currency Yahoo last quoted a foreign listing in. A listing does not
+   * change currency, so an answer is kept for the life of the process.
+   */
+  private readonly quoteCurrencies = new Map<string, string>();
+
   constructor(@Optional() amfi?: AmfiService, @Optional() overrides?: MasterOverrideStore) {
     this.amfi = amfi ?? new AmfiService();
     this.overrides = overrides ?? null;
@@ -297,6 +312,24 @@ export class MarketService {
     return result;
   }
 
+  /**
+   * The currency a symbol's PRICE HISTORY is in. Only a foreign listing needs
+   * asking for (see CSPX.L in trade-currency.ts); a manual price's currency is
+   * deliberately not consulted, because it says nothing about past closes.
+   */
+  async currencyOf(rawTicker: string): Promise<string> {
+    const ticker = rawTicker.trim().toUpperCase();
+    if (!isForeignListing(ticker)) return nativeCurrencyOf(ticker);
+    const known = this.quoteCurrencies.get(ticker);
+    if (known) return known;
+    try {
+      await this.fromYahoo(ticker);
+    } catch (error) {
+      this.logger.warn(`Currency of ${ticker} inferred from its exchange: ${(error as Error).message}`);
+    }
+    return this.quoteCurrencies.get(ticker) ?? nativeCurrencyOf(ticker);
+  }
+
   /** A lookup answered from the security master's fixed price rather than a quote. */
   private fromOverride(ticker: string, o: PriceOverride): LookupResult {
     const market = marketForSymbol(ticker);
@@ -308,7 +341,8 @@ export class MarketService {
       country: o.country,
       exchange: o.exchange,
       currentPrice: o.price,
-      currency: o.currency || currencyForMarket(market),
+      currency: nativeCurrencyOf(ticker, o.currency),
+      currencyConfirmed: true,
       theme: deriveTheme(o.sector, o.industry),
       source: 'manual',
       market,
@@ -421,13 +455,19 @@ export class MarketService {
       .filter((s) => s.numerator > 0 && s.denominator > 0)
       .map((s) => ({ day: localDay(s.date), factor: s.numerator / s.denominator }));
 
+    const quoted = parseQuoteCurrency(result?.meta?.currency);
+    if (quoted) this.quoteCurrencies.set(symbol, quoted.currency);
+    const divisor = quoted?.divisor ?? 1;
+
     const bars: DailyClose[] = [];
     for (let i = 0; i < timestamps.length; i++) {
-      const close = closes[i];
+      const raw = closes[i];
       // A null close is usually the still-open current session, but Yahoo also
       // drops whole settled sessions for thinly-traded symbols (common on .NS).
       // Either way there is no close to record, so the bar is skipped here.
-      if (close == null) continue;
+      if (raw == null) continue;
+      // London quotes pence: 126.70 is 1.267 pounds.
+      const close = raw / divisor;
       const date = localDay(timestamps[i]);
       // A bar before a split's ex-date was divided by that split's factor;
       // multiplying it back restores the price the market actually printed.
@@ -542,9 +582,10 @@ export class MarketService {
       return null;
     }
 
+    const divisor = parseQuoteCurrency(meta?.currency)?.divisor ?? 1;
     const value: DayChange = {
-      currentPrice: price,
-      priorClose: prior,
+      currentPrice: price / divisor,
+      priorClose: prior / divisor,
       changePercent: ((price - prior) / prior) * 100,
     };
     this.dayChangeCache.set(ticker, {
@@ -730,6 +771,7 @@ export class MarketService {
       exchange: 'AMFI',
       currentPrice: scheme.nav ?? undefined,
       currency: 'INR',
+      currencyConfirmed: true,
       theme: scheme.amc,
       source: 'amfi',
       market: 'INDIA',
@@ -766,7 +808,8 @@ export class MarketService {
       // The offline table predates multi-market support and carries no currency,
       // so derive it from the symbol rather than letting an Indian fallback
       // report a US dollar price.
-      currency: hit.currency ?? currencyForMarket(market),
+      currency: nativeCurrencyOf(ticker, hit.currency, hit.exchange),
+      currencyConfirmed: !!hit.currency,
       theme: deriveTheme(hit.sector, hit.industry),
       source: 'fallback',
       market,
@@ -815,17 +858,25 @@ export class MarketService {
     const country =
       (await this.fetchCountry(ticker)) || fallback?.country || '';
 
+    const exchange = quote?.exchDisp || meta?.fullExchangeName || meta?.exchangeName || fallback?.exchange || '';
+    // Yahoo reports the quote's own currency, which is authoritative; the
+    // exchange decides only when it is absent. The book the ticker was typed
+    // in never does. Pence are turned into pounds here, once, for every reader.
+    const quoted = parseQuoteCurrency(meta?.currency);
+    if (quoted) this.quoteCurrencies.set(ticker, quoted.currency);
+
     return {
       ticker,
       company,
       sector,
       industry,
       country,
-      exchange: quote?.exchDisp || meta?.fullExchangeName || meta?.exchangeName || fallback?.exchange || '',
-      currentPrice: typeof meta?.regularMarketPrice === 'number' ? meta.regularMarketPrice : undefined,
-      // Yahoo reports the quote's own currency (INR for an NSE listing), which is
-      // authoritative — fall back to the market's currency only when it's absent.
-      currency: meta?.currency || currencyForMarket(marketForSymbol(ticker)),
+      exchange,
+      currentPrice:
+        typeof meta?.regularMarketPrice === 'number' ? meta.regularMarketPrice / (quoted?.divisor ?? 1) : undefined,
+      currency: quoted?.currency ?? nativeCurrencyOf(ticker, null, exchange),
+      currencyConfirmed: !!quoted,
+      ...(quoted?.note ? { priceNote: quoted.note } : {}),
       theme: deriveTheme(sector, industry),
       source: 'yahoo',
       market: marketForSymbol(ticker),

@@ -436,6 +436,17 @@ model Holding {
   targetWeight      Float @default(0)
   holdingDays       Int   @default(0)
 
+  // ── Foreign listings ─────────────────────────────────────────────────────
+  // Everything above is in the CLIENT'S BOOK CURRENCY, whatever the security
+  // trades in; every total adds those columns up. These two are null for a
+  // security that trades in the book's own currency.
+
+  /// ISO code the position was bought in ('JPY' for 7203.T in a US book).
+  tradeCurrency     String?
+  /// Average cost per share in `tradeCurrency`. Null when any lot behind the
+  /// position was booked without its native amount: unknown, not zero.
+  averageCostNative Float?
+
   investmentThesis String?
   notes            String?
 
@@ -483,6 +494,17 @@ model Transaction {
   /// (0.2760 × lot share). Lets a replay that carries a DIFFERENT basis (the
   /// 30-June reconstruction) apportion its own figure instead of `costBasis`.
   costFactor        Float?
+
+  // ── Trades in another currency ───────────────────────────────────────────
+  // `price` and `amount` are always in the client's book currency. A trade in
+  // any other currency also keeps what it was and the rate that converted it:
+  // amount = amountNative × fxRateToBase. Null on every other row.
+  // See holdings/native-trade.ts.
+  tradeCurrency String?
+  priceNative   Float?
+  amountNative  Float?
+  /// Book currency per ONE unit of `tradeCurrency`, on the trade date.
+  fxRateToBase  Float?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

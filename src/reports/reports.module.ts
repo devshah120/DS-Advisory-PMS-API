@@ -6,6 +6,7 @@ import { PrismaModule } from '../common/prisma/prisma.module';
 import { PortfolioReconstructionModule } from '../portfolio-reconstruction/portfolio-reconstruction.module';
 import { HoldingsModule } from '../holdings/holdings.module';
 import { MarketModule } from '../market/market.module';
+import { HistoricalPriceModule } from '../historical-price/historical-price.module';
 import { FeeCloseScheduler } from './fee-close.scheduler';
 import { FxRateService } from './tax/fx-rate.service';
 import { ScheduleFaService } from './tax/schedule-fa.service';
@@ -20,7 +21,7 @@ import { TaxReportsController } from './tax/tax-reports.controller';
   // HoldingsModule supplies IsinResolverService (NSE masters: ISIN, name and
   // ETF class per symbol) and MarketModule the price history, both for the
   // tax reports.
-  imports: [PrismaModule, PortfolioReconstructionModule, HoldingsModule, MarketModule],
+  imports: [PrismaModule, PortfolioReconstructionModule, HoldingsModule, MarketModule, HistoricalPriceModule],
   controllers: [ReportsController, TaxReportsController],
   providers: [
     ReportsService,

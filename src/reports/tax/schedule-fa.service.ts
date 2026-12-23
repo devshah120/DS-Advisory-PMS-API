@@ -1,3 +1,4 @@
+import { isForeignListing } from '../../common/trade-currency';
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { Actor, assertCanAccessClient } from '../../common/ownership-scope';
@@ -55,6 +56,7 @@ export class ScheduleFaService {
     private market: MarketService,
     private fxRates: FxRateService,
     private reference: TaxReferenceService,
+    private prices: HistoricalPriceService,
   ) {}
 
   async forClient(clientId: string, actor: Actor, year?: number): Promise<ScheduleFaReport> {
@@ -129,7 +131,9 @@ export class ScheduleFaService {
     ]);
     const names = new Map([...info].map(([t, i]) => [t, i.name]));
 
-    const result = buildScheduleFa({ ...base, fx, names, closes });
+    const countries = await this.foreignCountries(client.id, tickers);
+
+    const result = buildScheduleFa({ ...base, fx, names, countries, closes });
     const status = await this.fxRates.status();
 
     return {
@@ -140,6 +144,37 @@ export class ScheduleFaService {
       fx: { latestDate: status.latestDate, sourceUrl: status.sourceUrl },
       ...result,
     };
+  }
+
+  /** The country of each security listed outside the US, as the holding records it. */
+  private async foreignCountries(clientId: string, tickers: string[]): Promise<Map<string, string>> {
+    const foreign = tickers.filter(isForeignListing);
+    if (foreign.length === 0) return new Map();
+    const held = await this.prisma.holding.findMany({
+      where: { clientId, ticker: { in: foreign } },
+      select: { ticker: true, country: true },
+    });
+    const known = new Map(held.map((h) => [h.ticker, h.country]));
+    return new Map(foreign.map((t) => [t, known.get(t) || 'Unknown']));
+  }
+
+  /** Closes in dollars, each at its own day's spot rate; a day with no rate is dropped. */
+  private async inDollars(ticker: string, bars: DailyCloseRaw[]): Promise<DailyCloseRaw[]> {
+    if (!isForeignListing(ticker) || bars.length === 0) return bars;
+    const native = await this.market.currencyOf(ticker);
+    if (native === 'USD') return bars;
+    const day = (d: string) => new Date(`${d}T00:00:00.000Z`);
+    const rate = await this.prices.rateSeries(
+      native,
+      'USD',
+      day(bars[0].date),
+      day(bars[bars.length - 1].date),
+      bars.map((b) => b.date),
+    );
+    return bars.flatMap((b) => {
+      const fx = rate(day(b.date));
+      return fx ? [{ date: b.date, close: b.close * fx }] : [];
+    });
   }
 
   /** Raw closes for each security, from the day it was first held in the year. */
@@ -153,7 +188,7 @@ export class ScheduleFaService {
       scoutRows.map(async ({ ticker, acquiredOn }) => {
         const from = acquiredOn && acquiredOn > periodStart ? acquiredOn : periodStart;
         if (from > periodEnd) return;
-        out.set(ticker, await this.dailyCloses(ticker, from, periodEnd));
+        out.set(ticker, await this.inDollars(ticker, await this.dailyCloses(ticker, from, periodEnd)));
       }),
     );
     return out;

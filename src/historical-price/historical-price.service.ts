@@ -1,6 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { DailyClose, MarketService } from '../market/market.service';
+import { crossRate, usdPairSymbol } from '../market/book-price';
+import { isForeignListing, nativeCurrencyOf } from '../common/trade-currency';
 
 const MS_PER_DAY = 86_400_000;
 
@@ -41,6 +43,14 @@ export interface ResolvedClose {
   price: number;
   /** The session this is the close of (YYYY-MM-DD). Today's date for `live`. */
   priceDate: string;
+  status: PriceStatus;
+}
+
+/** Units of one currency per unit of another on a date, with its evidence. */
+export interface ResolvedRate {
+  rate: number;
+  /** The older session of the two dollar legs it is crossed from. */
+  rateDate: string;
   status: PriceStatus;
 }
 
@@ -144,29 +154,107 @@ export class HistoricalPriceService {
    * special-cased toward the SAME source the rest of the product already treats
    * as today's truth.
    */
-  async closeOn(ticker: string, date: Date): Promise<number | null> {
-    return (await this.resolveClose(ticker, date))?.price ?? null;
+  async closeOn(ticker: string, date: Date, book?: string): Promise<number | null> {
+    return (await this.resolveCloseIn(ticker, date, book))?.price ?? null;
   }
 
   /** Batched convenience wrapper — one query per ticker, run concurrently. */
-  async closesOn(tickers: string[], date: Date): Promise<Map<string, number>> {
-    const resolved = await this.resolveCloses(tickers, date);
+  async closesOn(tickers: string[], date: Date, book?: string): Promise<Map<string, number>> {
+    const resolved = await this.resolveCloses(tickers, date, book);
     return new Map([...resolved].map(([ticker, r]) => [ticker, r.price]));
   }
 
-  /** `closesOn` with each price's session date and provenance, for callers that report them. */
-  async resolveCloses(tickers: string[], date: Date): Promise<Map<string, ResolvedClose>> {
+  /**
+   * `closesOn` with each price's session date and provenance, for callers that
+   * report them.
+   *
+   * `book` is the currency of the mandate being valued. Any caller that
+   * multiplies the result by a share count MUST pass it: without it the price
+   * is in the listing's own currency, which is right only for an index or an
+   * FX pair.
+   */
+  async resolveCloses(tickers: string[], date: Date, book?: string): Promise<Map<string, ResolvedClose>> {
     const unique = [...new Set(tickers)];
     const out = new Map<string, ResolvedClose>();
 
     await Promise.all(
       unique.map(async (ticker) => {
-        const resolved = await this.resolveClose(ticker, date);
+        const resolved = await this.resolveCloseIn(ticker, date, book);
         if (resolved) out.set(ticker, resolved);
       }),
     );
 
     return out;
+  }
+
+  /**
+   * `resolveClose` in a book's currency, converted at that date's rate. Null
+   * when the price exists but its rate does not: an unconverted price would be
+   * wrong by the whole exchange rate, so it is treated as no price.
+   */
+  private async resolveCloseIn(ticker: string, date: Date, book?: string): Promise<ResolvedClose | null> {
+    const resolved = await this.resolveClose(ticker, date);
+    if (!resolved || !book) return resolved;
+    // A live price may be one a person fixed, in a currency of its own.
+    const native =
+      resolved.status === 'live'
+        ? nativeCurrencyOf(ticker, (await this.market.lookup(ticker)).currency)
+        : await this.nativeCurrency(ticker);
+    if (native === book) return resolved;
+
+    const fx = await this.rateOn(native, book, date);
+    if (!fx) {
+      this.logger.warn(`No ${native}/${book} rate for ${isoDay(date)}; ${ticker} is left unpriced`);
+      return null;
+    }
+    return {
+      ...resolved,
+      price: resolved.price * fx.rate,
+      status: fx.status === 'stale' ? 'stale' : resolved.status,
+    };
+  }
+
+  private async nativeCurrency(ticker: string): Promise<string> {
+    return isForeignListing(ticker) ? this.market.currencyOf(ticker) : nativeCurrencyOf(ticker);
+  }
+
+  /** Units of `to` per unit of `from` on or before `date` (live for today); null with no rate. */
+  async rateOn(from: string, to: string, date: Date): Promise<ResolvedRate | null> {
+    if (from === to) return { rate: 1, rateDate: isoDay(utcDay(date)), status: 'close' };
+    const legs = new Map<string, ResolvedClose>();
+    await Promise.all(
+      [from, to]
+        .filter((c) => c !== 'USD')
+        .map(async (c) => {
+          const leg = await this.resolveClose(usdPairSymbol(c), date);
+          if (leg && leg.price > 0) legs.set(c, leg);
+        }),
+    );
+    if ([from, to].some((c) => c !== 'USD' && !legs.has(c))) return null;
+    const used = [...legs.values()];
+    return {
+      rate: crossRate(from, to, (c) => legs.get(c)!.price),
+      rateDate: used.map((l) => l.priceDate).sort()[0],
+      status: used.some((l) => l.status === 'stale') ? 'stale' : used.some((l) => l.status === 'close') ? 'close' : 'live',
+    };
+  }
+
+  /** `rateOn` for every day of a window from one series per currency. */
+  async rateSeries(
+    from: string,
+    to: string,
+    start: Date,
+    end: Date,
+    sessions: ReadonlyArray<string>,
+  ): Promise<(date: Date) => number | null> {
+    if (from === to) return () => 1;
+    const needed = [from, to].filter((c) => c !== 'USD');
+    const series = await this.closeSeries(needed.map(usdPairSymbol), start, end, sessions);
+    return (date) => {
+      const legs = new Map(needed.map((c) => [c, series.get(usdPairSymbol(c))?.at(date) ?? null]));
+      if ([...legs.values()].some((v) => !v)) return null;
+      return crossRate(from, to, (c) => legs.get(c)!);
+    };
   }
 
   /**
@@ -222,7 +310,10 @@ export class HistoricalPriceService {
     from: Date,
     to: Date,
     sessions: ReadonlyArray<string>,
+    /** As in `resolveCloses`: pass the mandate's currency when valuing holdings. */
+    book?: string,
   ): Promise<Map<string, CloseSeries>> {
+    if (book) return this.closeSeriesIn(tickers, from, to, sessions, book);
     const unique = [...new Set(tickers)];
     const start = addDays(utcDay(from), -HistoricalPriceService.BACKFILL_LOOKBACK_DAYS);
     const rows = unique.length
@@ -279,6 +370,37 @@ export class HistoricalPriceService {
         for (let t = queue.shift(); t !== undefined; t = queue.shift()) await load(t);
       }),
     );
+    return out;
+  }
+
+  /** `closeSeries` with each close converted at its own day's rate. */
+  private async closeSeriesIn(
+    tickers: string[],
+    from: Date,
+    to: Date,
+    sessions: ReadonlyArray<string>,
+    book: string,
+  ): Promise<Map<string, CloseSeries>> {
+    const out = await this.closeSeries(tickers, from, to, sessions);
+    const currencies = new Map<string, string>();
+    for (const ticker of out.keys()) currencies.set(ticker, await this.nativeCurrency(ticker));
+
+    const rates = new Map<string, (date: Date) => number | null>();
+    for (const native of new Set(currencies.values())) {
+      if (native !== book) rates.set(native, await this.rateSeries(native, book, from, to, sessions));
+    }
+    for (const [ticker, series] of out) {
+      const rate = rates.get(currencies.get(ticker)!);
+      if (!rate) continue;
+      out.set(ticker, {
+        days: series.days,
+        at: (date) => {
+          const close = series.at(date);
+          const fx = rate(date);
+          return close === null || fx === null ? null : close * fx;
+        },
+      });
+    }
     return out;
   }
 

@@ -1,3 +1,4 @@
+import { editNativeTrade } from '../holdings/native-trade';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { assertLedgerWritesAllowed } from '../corporate-actions/demerger-lock';
 import { Prisma } from '@prisma/client';
@@ -363,7 +364,7 @@ export class TransactionsService {
 
     // An empty patch would otherwise bump `updatedAt` and report success for a
     // save that changed nothing, so it is answered from the read instead.
-    if (Object.keys(data).length === 0) {
+    if (Object.keys(data).length === 0 && dto.amountNative === undefined && dto.fxRateToBase === undefined) {
       const current = await this.findOne(id, actor);
       if (!current) throw new NotFoundException('Transaction not found');
       return current;
@@ -375,6 +376,13 @@ export class TransactionsService {
       where: { id, ...relatedClientWhere(actor) },
     });
     if (!found) throw new NotFoundException('Transaction not found');
+
+    // A trade in another currency: whichever side was corrected, amount, native
+    // amount and rate are written together so they still multiply out.
+    if (dto.amount !== undefined || dto.quantity !== undefined || dto.amountNative !== undefined || dto.fxRateToBase !== undefined) {
+      const native = editNativeTrade(found, dto);
+      if (native) Object.assign(data, native);
+    }
 
     // Both the row as it is and as the edit would leave it: moving a trade
     // INTO a demerger's protected window is as damaging as editing one in it.
@@ -551,6 +559,20 @@ export class TransactionsService {
     }
     const averageCost = quantity > 0 ? costBasis / quantity : 0;
 
+    // The native cost moves by the same difference, while both sides of it are
+    // known. An empty side is a known zero, not an unknown.
+    const nativeOf = (p: ReplayedPosition) => (p.quantity > 0 ? p.costBasisNative : 0);
+    const [nativeBefore, nativeAfter] = [nativeOf(before), nativeOf(after)];
+    const heldNative = holding.quantity > 0 ? holding.averageCostNative : 0;
+    let nativeCost: { averageCostNative?: number | null } = {};
+    if (after.costBasisNative !== undefined || holding.averageCostNative != null) {
+      const total =
+        nativeBefore !== undefined && nativeAfter !== undefined && heldNative != null
+          ? heldNative * holding.quantity + nativeAfter - nativeBefore
+          : null;
+      nativeCost = { averageCostNative: total !== null && total > 0 && quantity > 0 ? total / quantity : null };
+    }
+
     await db.holding.update({
       where: { id: holding.id },
       data: {
@@ -558,6 +580,7 @@ export class TransactionsService {
         averageCost,
         realizedPnL: holding.realizedPnL + dr,
         ...derive(quantity, averageCost, holding.currentPrice),
+        ...nativeCost,
       },
     });
   }
