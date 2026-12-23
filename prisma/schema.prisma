@@ -2242,6 +2242,79 @@ model BrokerFill {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Universal file import (src/imports/universal)
+//
+// Plain strings, no enums: a new enum value in a row would break an older
+// deployed build (see the enum note on TransactionType). The indexes come from
+// scripts/create-import-indexes.ts, not from Prisma.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// How to read one broker's file layout, saved once and applied to every later
+/// file with the same column headers. Private to the login that saved it.
+model ImportMappingPreset {
+  id      String @id @default(cuid()) @map("_id")
+  ownerId String
+  name    String
+
+  /// The file's headers lower-cased, stripped of punctuation, sorted and joined.
+  headerFingerprint String
+  /// 'holdings' | 'transactions'
+  uploadMode        String
+  /// 0-based row of the header, for a row the user picked by hand.
+  headerRowIndex    Int     @default(0)
+  sheetName         String?
+
+  /// { field: { header, nth } }: columns by header, not position.
+  columnMapJson       Json
+  multiFeeColumnsJson Json
+  actionMapJson       Json
+  currencyMapJson     Json
+  /// { splitQuantity, noAction }
+  optionsJson         Json
+
+  dateFormat      String
+  defaultCurrency String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([ownerId, headerFingerprint])
+  @@map("import_mapping_presets")
+}
+
+/// One confirmed file import. Written when the user confirms the preview, never
+/// on upload. A large file is booked in several requests against one batch.
+model ImportBatch {
+  id     String @id @default(cuid()) @map("_id")
+  userId String
+
+  fileName   String
+  /// 'holdings' | 'transactions'
+  mode       String
+  presetName String?
+  clientIds  String[] @default([])
+  /// 'OPEN' while its requests run, then 'DONE'.
+  status     String   @default("OPEN")
+
+  imported Int @default(0)
+  skipped  Int @default(0)
+  failed   Int @default(0)
+
+  /// { clientId: [tickers held when the batch began] }. Tells a position the
+  /// book already had from one this batch has just opened.
+  heldAtStart Json
+  /// One entry per row: line, client, ticker, action, outcome, the ledger
+  /// reference it was booked under, and the FX rate on its date.
+  results     Json[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId, createdAt])
+  @@map("import_batches")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Audit trail
 // ─────────────────────────────────────────────────────────────────────────────
 

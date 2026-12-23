@@ -1,5 +1,6 @@
 import { NestFactory } from '@nestjs/core';
 import { BadRequestException, ValidationPipe } from '@nestjs/common';
+import { json, NextFunction, Request, Response } from 'express';
 import { ValidationError } from 'class-validator';
 import { AppModule } from './app.module';
 
@@ -35,6 +36,13 @@ async function bootstrap() {
     origin: process.env.CORS_ORIGIN || 'http://localhost:3000',
     credentials: true,
   });
+
+  // A year of trades is a few thousand rows. Only this route takes a body over
+  // Express's 100 kB default; the rest of the API keeps it. The wrapper matters:
+  // Nest skips its own JSON parser for every route once it finds a middleware
+  // named `jsonParser`, which is what json() returns.
+  const importJson = json({ limit: '6mb' });
+  app.use('/api/imports/universal', (req: Request, res: Response, next: NextFunction) => importJson(req, res, next));
 
   app.useGlobalPipes(
     new ValidationPipe({

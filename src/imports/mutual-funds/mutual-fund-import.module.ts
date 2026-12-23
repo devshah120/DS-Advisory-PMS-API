@@ -10,5 +10,7 @@ import { MutualFundImportService } from './mutual-fund-import.service';
   imports: [PrismaModule, MarketModule, HoldingsModule, TransactionsModule],
   controllers: [MutualFundImportController],
   providers: [MutualFundImportService],
+  // The universal file import matches funds through the same resolver.
+  exports: [MutualFundImportService],
 })
 export class MutualFundImportModule {}

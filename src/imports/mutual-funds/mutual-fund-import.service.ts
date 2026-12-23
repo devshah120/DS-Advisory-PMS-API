@@ -153,6 +153,40 @@ export class MutualFundImportService {
     return results.map((s) => toOption(s, s.isins.includes(upper) ? upper : undefined));
   }
 
+  /**
+   * One fund named by the universal file import, matched exactly as a statement
+   * row is: ISIN, then AMFI code, then name, with the plan settled by value.
+   */
+  async matchFund(fund: {
+    isin: string | null;
+    amfiCode: string | null;
+    name: string;
+    units: number | null;
+    currentValue: number | null;
+    date: string | null;
+  }): Promise<Pick<MfPreviewRow, 'isin' | 'resolvedName' | 'resolution' | 'alternatives' | 'notes'>> {
+    const row: StatementRow = {
+      line: 1,
+      kind: 'HOLDING',
+      side: 'BUY',
+      rawType: null,
+      date: fund.date,
+      schemeName: fund.name,
+      folio: null,
+      isin: fund.isin,
+      amfiCode: fund.amfiCode,
+      units: fund.units,
+      nav: null,
+      amount: null,
+      charges: 0,
+      currentValue: fund.currentValue,
+      issues: [],
+      notes: [],
+      include: true,
+    };
+    return (await this.resolve([row], null))[0];
+  }
+
   async preview(
     file: Buffer,
     fileName: string,

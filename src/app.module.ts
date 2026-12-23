@@ -11,6 +11,7 @@ import { ClientsModule } from './clients/clients.module';
 import { FamiliesModule } from './families/families.module';
 import { HoldingsModule } from './holdings/holdings.module';
 import { MutualFundImportModule } from './imports/mutual-funds/mutual-fund-import.module';
+import { UniversalImportModule } from './imports/universal/universal-import.module';
 import { TransactionsModule } from './transactions/transactions.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { ResearchModule } from './research/research.module';
@@ -47,6 +48,8 @@ import { ImpersonationInterceptor } from './auth/impersonation';
     FamiliesModule,
     HoldingsModule,
     MutualFundImportModule,
+    // Any broker file, mapped in the browser and booked after a preview. See universal-import.module.ts.
+    UniversalImportModule,
     TransactionsModule,
     DashboardModule,
     ResearchModule,
