@@ -35,6 +35,8 @@ export interface ScanRow {
   bseSymbol: string | null;
   /** Other symbols the share has traded under in the window; a holding may still carry one. */
   formerSymbols: string[];
+  /** Not in the price files: MarketScannerService fills it in after the scan. Null for an ETF, or when unknown. */
+  marketCapInr: number | null;
   close: number;
   /** Against the previous traded close, restated for a split on the day. Null on a first day. */
   dayChangePct: number | null;
@@ -272,6 +274,7 @@ export class MarketScan {
         kind: isFundIsin(row.isin) ? 'ETF' : 'STOCK',
         bseSymbol: c.bseSymbol,
         formerSymbols: c.symbols.filter((s) => s !== row.symbol),
+        marketCapInr: null,
         close: row.close,
         dayChangePct: c.prevClose ? (row.close / c.prevClose - 1) * 100 : null,
         high52: c.high52,

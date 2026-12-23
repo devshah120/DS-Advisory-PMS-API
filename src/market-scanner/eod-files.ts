@@ -223,6 +223,32 @@ export function parsePriceActions(csv: string): PriceAction[] {
   return [...out.values()];
 }
 
+/* ── Market capitalisation ──────────────────────────────────────────────── */
+
+/**
+ * NSE's `mcap` file: symbol → market capitalisation in rupees (issued shares ×
+ * close). NSE updates the share count on a split's or bonus's ex-date, so the
+ * figure needs no restating. ETFs are not in it. The file ends with
+ * total lines that put "Total" where the symbol goes (also a real ticker) and
+ * leave the series blank.
+ */
+export function parseMarketCaps(csv: string): Map<string, number> {
+  const lines = csv.split(/\r?\n/);
+  const head = lines[0].split(',').map((h) => h.trim());
+  const symbol = head.indexOf('Symbol');
+  const series = head.indexOf('Series');
+  const cap = head.findIndex((h) => h.startsWith('Market Cap'));
+  if (symbol < 0 || series < 0 || cap < 0) throw new Error('Not an NSE market capitalisation file');
+  const out = new Map<string, number>();
+  for (const line of lines.slice(1)) {
+    const f = line.split(',');
+    const key = (f[symbol] ?? '').trim().toUpperCase();
+    const value = num(f[cap]);
+    if ((f[series] ?? '').trim() && value > 0) out.set(key, value);
+  }
+  return out;
+}
+
 /* ── Zip ────────────────────────────────────────────────────────────────── */
 
 /**

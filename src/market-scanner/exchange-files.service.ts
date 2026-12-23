@@ -4,6 +4,7 @@ import {
   PriceAction,
   mergeExchanges,
   parseDelivery,
+  parseMarketCaps,
   parsePriceActions,
   parseUdiff,
   readZipEntry,
@@ -59,6 +60,12 @@ export class ExchangeFilesService {
   async priceActions(date: string): Promise<PriceAction[] | null> {
     const zip = await this.get(`${NSE}/archives/equities/bhavcopy/pr/PR${dmy(date, 2)}.zip`);
     return zip ? parsePriceActions(readZipEntry(zip, /(^|\/)bc\d+\.csv$/i)) : null;
+  }
+
+  /** NSE symbol → market capitalisation in rupees, from NSE's report for `date`. Null when there is no report. */
+  async marketCaps(date: string): Promise<Map<string, number> | null> {
+    const zip = await this.get(`${NSE}/archives/equities/bhavcopy/pr/PR${dmy(date, 2)}.zip`);
+    return zip ? parseMarketCaps(readZipEntry(zip, /(^|\/)mcap\d+\.csv$/i)) : null;
   }
 
   /** The file, or null on 404. Retries once, because a year's load is a thousand requests. */

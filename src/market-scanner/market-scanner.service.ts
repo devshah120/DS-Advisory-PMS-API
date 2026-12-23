@@ -3,6 +3,7 @@ import { PrismaService } from '../common/prisma/prisma.service';
 import { Actor, clientWhere, ownedWhere } from '../common/ownership-scope';
 import { isMutualFundSymbol } from '../common/asset-class';
 import { IsinResolverService } from '../holdings/contract-note/isin-resolver.service';
+import { MarketService } from '../market/market.service';
 import { ExchangeFilesService } from './exchange-files.service';
 import type { PriceAction } from './eod-files';
 import { packJson, packRows, unpackJson, unpackRows } from './eod-store';
@@ -19,6 +20,8 @@ const ACTIONS_HORIZON_DAYS = 6;
 /** Stop asking once the exchange has refused this many days running. */
 const MAX_CONSECUTIVE_FAILURES = 3;
 const READ_BATCH = 12;
+/** Symbols per MarketService.marketCaps call, which answers for 300 at most. */
+const CAP_BATCH = 300;
 /** The widest filters the page offers: anything inside them is sent. */
 const NEAR_HIGH_PCT = -5;
 const LOWEST_MULTIPLE = 1.5;
@@ -94,6 +97,7 @@ export class MarketScannerService {
     private prisma: PrismaService,
     private files: ExchangeFilesService,
     private isins: IsinResolverService,
+    private market: MarketService,
   ) {}
 
   // ── Refresh ───────────────────────────────────────────────────────────────
@@ -245,13 +249,15 @@ export class MarketScannerService {
     return added;
   }
 
-  /** Whether the stored scan already covers exactly these sessions. */
+  /** Whether the stored scan already covers exactly these sessions, market caps included. */
   private async isScanned(sessions: string[]): Promise<boolean> {
     const head = await this.prisma.marketScanSnapshot.findUnique({
       where: { id: 'latest' },
       select: { asOf: true, sessions: true },
     });
-    return head?.asOf === sessions[sessions.length - 1] && head.sessions === sessions.length;
+    if (head?.asOf !== sessions[sessions.length - 1] || head.sessions !== sessions.length) return false;
+    // A scan stored before market caps were added carries none, and is run again.
+    return !!(await this.latest())?.rows.some((r) => r.marketCapInr);
   }
 
   private async scan(sessions: string[], missing: string[]): Promise<void> {
@@ -271,8 +277,8 @@ export class MarketScannerService {
       for (const s of batch) scan.addSession(s.id, unpackRows(s.rows));
     }
 
-    const rows = await this.withFullNames(scan.results());
     const asOf = sessions[sessions.length - 1];
+    const rows = await this.withMarketCaps(await this.withFullNames(scan.results()), asOf);
     const data = { asOf, sessions: sessions.length, missing, rows: packJson(rows.map(rounded)), computedAt: new Date() };
     await this.prisma.marketScanSnapshot.upsert({
       where: { id: 'latest' },
@@ -291,6 +297,38 @@ export class MarketScannerService {
       this.logger.warn(`NSE security masters unavailable, using bhavcopy names: ${(e as Error).message}`);
       return rows;
     }
+  }
+
+  /**
+   * NSE's own figure for its shares, Yahoo's for the BSE-only ones, which no
+   * public BSE file covers. A source that does not answer leaves each share the
+   * cap from the last scan: a day old is still the right size.
+   */
+  private async withMarketCaps(rows: ScanRow[], asOf: string): Promise<ScanRow[]> {
+    const nse = await this.files.marketCaps(asOf).catch((e: Error): null => {
+      this.logger.warn(`NSE market caps for ${asOf}: ${e.message}`);
+      return null;
+    });
+
+    const bse = new Map<string, number | null>();
+    const bseOnly = rows.filter((r) => r.exchange === 'BSE' && r.kind === 'STOCK').map((r) => r.ticker);
+    try {
+      for (let i = 0; i < bseOnly.length; i += CAP_BATCH) {
+        const quotes = await this.market.marketCaps(bseOnly.slice(i, i + CAP_BATCH));
+        for (const [ticker, q] of Object.entries(quotes)) bse.set(ticker, q.marketCapInr);
+      }
+    } catch (e) {
+      this.logger.warn(`BSE market caps: ${(e as Error).message}`);
+    }
+
+    const before = new Map((await this.latest())?.rows.map((r) => [r.isin, r.marketCapInr]) ?? []);
+    return rows.map((r) => ({
+      ...r,
+      marketCapInr:
+        r.kind === 'ETF'
+          ? null
+          : ((r.exchange === 'NSE' ? nse?.get(r.symbol) : bse.get(r.ticker)) ?? before.get(r.isin) ?? null),
+    }));
   }
 
   // ── Read ──────────────────────────────────────────────────────────────────
@@ -436,6 +474,7 @@ function rounded(r: ScanRow): ScanRow {
   const dp = (n: number | null, d: number) => (n === null ? null : Number(n.toFixed(d)));
   return {
     ...r,
+    marketCapInr: dp(r.marketCapInr, 0),
     dayChangePct: dp(r.dayChangePct, 4),
     high52: dp(r.high52, 2),
     low52: dp(r.low52, 2),

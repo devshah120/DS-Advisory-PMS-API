@@ -1,4 +1,4 @@
-import { mergeExchanges, parseDelivery, parsePriceActions, parseUdiff } from './eod-files';
+import { mergeExchanges, parseDelivery, parseMarketCaps, parsePriceActions, parseUdiff } from './eod-files';
 import type { EodRow, PriceAction } from './eod-files';
 import { packRows, unpackRows } from './eod-store';
 import { MarketScan, MIN_SESSIONS_FOR_EXTREMES } from './scan';
@@ -79,6 +79,19 @@ describe('exchange files', () => {
       ['G', 'RIGHTS', 1],
       ['H', 'RIGHTS', 1],
     ]);
+  });
+
+  it('reads NSE market caps, and not the total lines under them', () => {
+    const caps = parseMarketCaps(
+      [
+        'Trade Date,Symbol,Series,Security Name,Category,Last Trade Date,Face Value(Rs.),Issue Size,Close Price/Paid up value(Rs.),Market Cap(Rs.)              ',
+        '22 DEC 2026,JIOFIN,EQ,JIO FIN SERVICES LTD     ,Listed    ,22 DEC 2026,              10.00,        6603141623,            201.80,  1332381916688.95    ',
+        '22 DEC 2026,TOTAL,EQ,TOTAL TRANSPORT SYS LTD  ,Listed    ,22 DEC 2026,              10.00,          16126973,             83.30,     1343538120.65     ',
+        '22 DEC 2026,Total     ,  ,                         ,          ,           ,               0.00,                 0,              0.00,503539052575991.75',
+      ].join('\n'),
+    );
+    expect([...caps]).toEqual([['JIOFIN', 1332381916688.95], ['TOTAL', 1343538120.65]]);
+    expect(() => parseMarketCaps('<!DOCTYPE html>')).toThrow(/Not an NSE market cap/);
   });
 
   it('packs and unpacks a session unchanged', () => {
@@ -233,7 +246,7 @@ describe('holding matching', () => {
       holding: { findMany: holdingWhere },
       watchlist: { findMany: watchWhere },
     };
-    const service = new MarketScannerService(prisma, null, null);
+    const service = new MarketScannerService(prisma, null, null, null);
     jest.spyOn(service as any, 'latest').mockResolvedValue({
       computedAt: 0,
       asOf: day(29),
@@ -245,6 +258,37 @@ describe('holding matching', () => {
     await service.view({ id: 'manager-1', role: 'PORTFOLIO_MANAGER' });
     expect(holdingWhere.mock.calls[0][0].where.client).toMatchObject({ market: 'INDIA', ownerId: 'manager-1' });
     expect(watchWhere.mock.calls[0][0].where).toMatchObject({ market: 'INDIA', ownerId: 'manager-1' });
+  });
+});
+
+/* ── Market capitalisation ──────────────────────────────────────────────── */
+
+describe('market caps', () => {
+  const [nse] = run(flat(1));
+  const [bse] = run(flat(1, 100, { isin: 'INE301O01023', symbol: 'NSDL', exchange: 'BSE', series: 'A' }));
+  const [etf] = run(flat(1, 100, { isin: 'INF204KB14I2', symbol: 'NIFTYBEES' }));
+
+  const attach = async (nseCaps: () => Promise<unknown>, bseCaps: () => Promise<unknown>, before: unknown[] = []) => {
+    const service = new MarketScannerService(null, { marketCaps: nseCaps } as any, null, { marketCaps: bseCaps } as any);
+    jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(service as any, 'latest').mockResolvedValue({ rows: before });
+    const rows = await (service as any).withMarketCaps([nse, bse, etf], '2026-12-22');
+    return rows.map((r: any) => r.marketCapInr);
+  };
+
+  it('takes NSE shares from NSE and BSE-only shares from the quote provider, and gives an ETF none', async () => {
+    const caps = await attach(
+      async () => new Map([['RELIANCE', 5e12]]),
+      async () => ({ 'NSDL.BO': { marketCapInr: 15e10 } }),
+    );
+    expect(caps).toEqual([5e12, 15e10, null]);
+  });
+
+  it('keeps the last scan’s caps when neither source answers', async () => {
+    const down = (): Promise<never> => Promise.reject(new Error('HTTP 503'));
+    const before = [{ ...nse, marketCapInr: 4e12 }, { ...bse, marketCapInr: 14e10 }];
+    expect(await attach(down, down, before)).toEqual([4e12, 14e10, null]);
+    expect(await attach(async () => null, down)).toEqual([null, null, null]);
   });
 });
 
@@ -261,7 +305,7 @@ describe('loading the history', () => {
       },
     };
     const asked = jest.fn(session);
-    const service = new MarketScannerService(prisma, { session: asked } as any, null);
+    const service = new MarketScannerService(prisma, { session: asked } as any, null, null);
     jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
     const { sessions, missing } = await (service as any).loadPrices();
     return { sessions, missing, written, asked: asked.mock.calls.map((c) => c[0]) };
