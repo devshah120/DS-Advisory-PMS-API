@@ -2009,6 +2009,9 @@ enum CorporateActionType {
   /// the two, optionally with a parent ticker change. Terms live in `details`
   /// (see corporate-actions/demerger.ts).
   DEMERGER
+  /// A tender or open-market buyback. Never applied on its own: each client
+  /// decided whether to tender, so shares accepted are entered per client.
+  BUYBACK
 }
 
 /// PART 4. The only transitions the service permits are:
@@ -2080,6 +2083,10 @@ model CorporateActionLedger {
   /// The Transaction rows this ledger entry created, so a re-run or an
   /// investigation can find them without guessing by date+ticker.
   transactionIds String[] @default([])
+  /// The ImportBatch (source 'corporate_action') that recorded this client's
+  /// before and after rows. Undo works from it. Null on lines applied before
+  /// the Corporate Actions Hub, whose undo works from transactionIds.
+  importBatchId String?
 
   processedAt DateTime @default(now())
 
@@ -2148,6 +2155,90 @@ model CorporateActionAuditLog {
   @@index([action])
   @@index([createdAt])
   @@map("corporate_action_audit_log")
+}
+
+/// What the Corporate Actions Hub knows about one symbol's data sources, and
+/// when each was last asked. Keyed on the symbol rather than held on
+/// InstrumentProfile, which has no row for more than half of what is held.
+/// The BSE code lives in BseScripCode.
+model CorporateActionSyncState {
+  /// Canonical symbol, as Holding.ticker spells it.
+  symbol String @id @map("_id")
+
+  /// SEC CIK, zero-padded to ten digits. Null when SEC lists no such ticker.
+  secCik        String?
+  cikCheckedAt  DateTime?
+  /// EODHD bills a 404 as a call, so an unknown symbol is not asked for again
+  /// until 30 days after this.
+  eodhdSymbol     String?
+  eodhdNotFoundAt DateTime?
+
+  lastCorpActionSyncAt   DateTime?
+  lastDividendSyncAt     DateTime?
+  lastEodhdSyncAt        DateTime?
+  lastEdgarCheckAt       DateTime?
+  lastTickerEventCheckAt DateTime?
+
+  updatedAt DateTime @updatedAt
+
+  @@map("corporate_action_sync_state")
+}
+
+/// Requests sent to each free data API, one row per provider per UTC day. The
+/// id is 'provider:YYYY-MM-DD': _id is the one index MongoDB always enforces,
+/// so two runs can never each start a count of their own.
+model ApiQuotaUsage {
+  id          String    @id @map("_id")
+  /// 'massive' | 'sec_edgar' | 'eodhd' | 'alphavantage', and 'nse_csv' /
+  /// 'bse_csv', which count files dropped by hand.
+  provider    String
+  /// UTC midnight. EODHD's own day also turns at midnight GMT.
+  usageDate   DateTime
+  callsUsed   Int       @default(0)
+  lastCallAt  DateTime?
+  lastError   String?
+  lastErrorAt DateTime?
+  /// For a dropped CSV: file name and counts.
+  note        String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([provider, usageDate])
+  @@map("api_quota_usage")
+}
+
+/// An SEC filing that may describe a corporate action. A prompt to read it,
+/// never a booking: nothing here reaches a portfolio until a person converts
+/// it into a CorporateAction.
+model FilingAlert {
+  /// The accession number, e.g. '0001193125-26-012345'.
+  id         String   @id @map("_id")
+  symbol     String
+  company    String?
+  cik        String
+  form       String
+  /// 8-K item numbers, e.g. ['2.01', '9.01'].
+  items      String[] @default([])
+  filingDate DateTime
+  reportDate DateTime?
+  description String?
+  url        String
+  note       String
+  /// False for an 8-K whose items never concern shares (results, a director).
+  relevant   Boolean  @default(true)
+  /// 'pending' | 'dismissed' | 'converted'
+  status     String   @default("pending")
+  corporateActionId String?
+  reviewedBy String?
+  reviewedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, filingDate])
+  @@index([symbol])
+  @@map("filing_alerts")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2289,8 +2380,16 @@ model ImportBatch {
   userId String
 
   fileName   String
-  /// 'holdings' | 'transactions'
+  /// 'holdings' | 'transactions' | 'corporate_action'
   mode       String
+  /// Null for a file. 'corporate_action' for the batch the engine writes when
+  /// it applies an action to one client, so the same undo covers both. Those
+  /// are listed in the Corporate Actions Hub, never in Upload History.
+  source     String?
+  corporateActionId String?
+  /// The statement date of a holdings file. A split that went ex on or before
+  /// it is already in the file's quantities and must not be applied again.
+  asOf       DateTime?
   presetName String?
   clientIds  String[] @default([])
   /// 'open' while its requests run (and for good, if one of them failed), then
@@ -2313,6 +2412,7 @@ model ImportBatch {
   updatedAt DateTime @updatedAt
 
   @@index([userId, createdAt])
+  @@index([corporateActionId])
   @@map("import_batches")
 }
 

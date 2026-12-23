@@ -182,6 +182,10 @@ export class CommitImportDto {
   @IsOptional() @IsString() @MaxLength(80)
   presetName?: string | null;
 
+  /** The statement date of a holdings file, YYYY-MM-DD. */
+  @IsOptional() @IsISO8601()
+  asOf?: string | null;
+
   /** When the preview was made. Trades booked by someone else since then are checked for again. */
   @IsISO8601()
   previewedAt: string;

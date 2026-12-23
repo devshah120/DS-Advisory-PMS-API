@@ -613,7 +613,7 @@ export function replayLots(
         unitCost: Math.abs(row.costBasis ?? 0) / qty,
         acquiredOn,
         fromBonus: false,
-        source: 'DEMERGER',
+        source: row.type.startsWith('DEMERGER') ? 'DEMERGER' : 'TRANSFER',
         fmvScale: 1,
       });
       continue;

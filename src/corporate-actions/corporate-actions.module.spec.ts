@@ -12,6 +12,7 @@
  * testing.
  */
 import { Test } from '@nestjs/testing';
+import { AuditModule } from '../audit/audit.module';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { CorporateActionsModule } from './corporate-actions.module';
 import { CorporateActionService } from './corporate-action.service';
@@ -25,7 +26,8 @@ import type { CorporateActionProvider } from './providers/corporate-action-provi
 
 describe('CorporateActionsModule (DI graph)', () => {
   const buildModule = () =>
-    Test.createTestingModule({ imports: [CorporateActionsModule] })
+    // The audit module is global in the app, so the test has to supply it.
+    Test.createTestingModule({ imports: [AuditModule, CorporateActionsModule] })
       .overrideProvider(PrismaService)
       .useValue({})
       .compile();
@@ -88,6 +90,7 @@ describe('CorporateActionsModule (DI graph)', () => {
       'SPIN_OFF',
       'MERGER',
       'ACQUISITION',
+      'BUYBACK',
       'TICKER_CHANGE',
       'NAME_CHANGE',
       'EXCHANGE_CHANGE',

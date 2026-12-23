@@ -76,6 +76,8 @@ export function restoredHolding(before: RowJson, after: RowJson, now: RowJson) {
     : derive(before.quantity, before.averageCost, now.currentPrice);
   return {
     ...details,
+    // Only a rename changes the symbol.
+    ...(before.ticker !== after.ticker ? { ticker: before.ticker as string } : {}),
     quantity: before.quantity as number,
     averageCost: before.averageCost as number,
     realizedPnL: before.realizedPnL as number,

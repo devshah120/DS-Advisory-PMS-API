@@ -229,6 +229,9 @@ export function shareDelta(row: { type: string; quantity: number | null }): numb
     // rename moves the shares from the old ticker to the new one.
     case 'DEMERGER_COST_ADJUSTMENT':
     case 'DEMERGER_ALLOTMENT':
+    // A rename moves the same way: out of the old ticker, into the new one.
+    // (A name or exchange change writes this type with no quantity.)
+    case 'TICKER_CHANGE':
       return row.quantity;
     default:
       return 0;
@@ -239,6 +242,11 @@ export function shareDelta(row: { type: string; quantity: number | null }): numb
 export const LOT_TRANSFER_TYPES: ReadonlySet<string> = new Set([
   'DEMERGER_COST_ADJUSTMENT',
   'DEMERGER_ALLOTMENT',
+  // A rename or a share exchange carries every lot, with its cost and purchase
+  // date, to the new symbol. See corporate-actions/lot-transfer.ts.
+  'TICKER_CHANGE',
+  'MERGER',
+  'ACQUISITION',
 ]);
 
 /**

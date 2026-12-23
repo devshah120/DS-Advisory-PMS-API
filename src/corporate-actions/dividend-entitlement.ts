@@ -43,6 +43,7 @@
  * `jun30Quantities` in flows.ts uses the same convention.
  */
 import type { Market } from '@prisma/client';
+import { dec, toMoney, toNumber } from '../common/decimal';
 import { LedgerEntry, shareDelta } from '../analytics/calculators/flows';
 import { istDay } from '../holdings/ledger-replay';
 import { normalize } from './ratio';
@@ -118,10 +119,19 @@ export interface Eligibility {
   status: 'OK' | 'BLOCKED';
   notes: string[];
   /**
-   * Splits only: set when the ledger already holds this split's row (keyed by
-   * hand), so processing must skip the client rather than apply it again.
+   * Set when the client's book already has this event from somewhere other
+   * than the engine: a split keyed by hand, a dividend imported from the
+   * broker, a holdings file dated after the split. Processing skips the client
+   * rather than booking it a second time.
    */
   recorded?: string;
+  /**
+   * Something a person must judge before this client is included, such as a
+   * holdings file with no statement date. The daily run leaves the client out.
+   */
+  caution?: string;
+  /** Shares a sibling split or bonus with the same ex-date already added, which this one also applies to. */
+  siblingShares?: number;
 }
 
 export function sharesHeldOnEve(input: {
@@ -239,7 +249,7 @@ export function asPaidPerShare(
 ): number {
   if ((event.basis ?? 'AS_PAID') === 'AS_PAID') return event.perShare;
   const exDay = tradeDay(event.exDate, market);
-  let dps = event.perShare;
+  let dps = dec(event.perShare);
   for (const s of splits) {
     if (s.ticker !== event.ticker || tradeDay(s.exDate, market) <= exDay) continue;
     if (s.multiplier === null) {
@@ -247,9 +257,9 @@ export function asPaidPerShare(
         `${event.ticker}: cannot restate a split-adjusted dividend through a split with no ratio.`,
       );
     }
-    dps *= s.multiplier;
+    dps = dps.mul(s.multiplier);
   }
-  return normalize(dps);
+  return toNumber(dps);
 }
 
 export interface Settlement {
@@ -271,9 +281,9 @@ export function settle(shares: number, perShare: number, withholdingRate = 0): S
   if (!Number.isFinite(withholdingRate) || withholdingRate < 0 || withholdingRate >= 1) {
     throw new RangeError(`Withholding rate is a fraction in [0, 1); got ${withholdingRate}.`);
   }
-  const gross = money(shares * perShare);
-  const withheld = money(gross * withholdingRate);
-  return { gross, withheld, net: money(gross - withheld) };
+  const gross = toMoney(dec(shares).mul(perShare));
+  const withheld = toMoney(dec(gross).mul(withholdingRate));
+  return { gross, withheld, net: toMoney(dec(gross).sub(withheld)) };
 }
 
 // ── One client, many events ─────────────────────────────────────────────────
@@ -412,11 +422,6 @@ function sum(values: number[]): number {
 
 function daysBetween(a: DayKey, b: DayKey): number {
   return Math.round((Date.parse(b) - Date.parse(a)) / MS_PER_DAY);
-}
-
-/** Rounded to the cent. Goes through toFixed first so 1.005 rounds up to 1.01, not down to 1.00. */
-function money(value: number): number {
-  return Math.round(Number((value * 100).toFixed(6))) / 100;
 }
 
 function fmt(n: number): string {

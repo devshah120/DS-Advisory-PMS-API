@@ -30,7 +30,7 @@ export const IMPORT_ACTIONS: ImportAction[] = [
 export const BOOKABLE_ACTIONS: ReadonlySet<ImportAction> = new Set(['BUY', 'SELL', 'DIVIDEND', 'REINVEST', 'BONUS', 'FEE'] as ImportAction[]);
 
 export const NOT_BOOKED_REASON: Partial<Record<ImportAction, string>> = {
-  SPLIT: 'Splits are booked automatically from corporate actions. Check the Stock Splits desk.',
+  SPLIT: 'Splits are applied from the Corporate Actions Hub, not from a trade file.',
   INTEREST: 'Orbit360 has no ledger entry for interest.',
   TAX: 'Orbit360 has no ledger entry for tax withheld.',
   TRANSFER_IN: 'A transfer has no cost, so returns and tax lots cannot read it. Map this action to Buy to book it at a price.',

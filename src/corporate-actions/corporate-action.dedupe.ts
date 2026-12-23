@@ -13,6 +13,8 @@
  */
 import { createHash } from 'crypto';
 import type { CorporateActionType } from '@prisma/client';
+import { agrees } from '../common/decimal';
+import { shareMultiplier } from './ratio';
 import {
   NormalizedCorporateAction,
   SOURCE_TIERS,
@@ -114,6 +116,68 @@ export function sameDayRange(date: Date): { gte: Date; lt: Date } {
   };
 }
 
+/** How close two figures must be to count as the same one. */
+export const FIGURE_TOLERANCE = 0.005;
+
+/** Cash dividends by either name, and everything that multiplies a share count. */
+const CASH_FAMILY: CorporateActionType[] = ['DIVIDEND', 'SPECIAL_DIVIDEND'];
+export const RATIO_FAMILY: CorporateActionType[] = ['STOCK_SPLIT', 'REVERSE_SPLIT', 'BONUS_ISSUE', 'STOCK_DIVIDEND'];
+
+/** Types another source may have filed the same event under. */
+export function typesThatMatch(type: CorporateActionType): CorporateActionType[] {
+  return [CASH_FAMILY, RATIO_FAMILY].find((family) => family.includes(type)) ?? [type];
+}
+
+/** A rename has no ex-date anyone agrees on; sources date it days apart. */
+const EVENT_WINDOW_DAYS: Partial<Record<CorporateActionType, number>> = { TICKER_CHANGE: 7 };
+export const eventWindowDays = (type: CorporateActionType): number => EVENT_WINDOW_DAYS[type] ?? 1;
+
+const calendarDay = (d: Date): number => Math.floor((d.getTime() + IST_OFFSET_MS) / DAY_MS);
+/** Whole calendar days between two date-only values, whichever midnight each was stored at. */
+export const dayGap = (a: Date, b: Date): number => Math.abs(calendarDay(a) - calendarDay(b));
+
+type EventFigures = {
+  actionType: CorporateActionType;
+  exDate?: Date | null;
+  effectiveDate: Date;
+  oldRatio?: number | null;
+  newRatio?: number | null;
+  cashAmount?: number | null;
+  newSymbol?: string | null;
+};
+
+/** Whether two reports give the same figure. Null when either gives none. */
+function figuresAgree(a: EventFigures, b: EventFigures): boolean | null {
+  if (RATIO_FAMILY.includes(a.actionType)) {
+    const [x, y] = [a, b].map((e) => shareMultiplier(e.actionType, e.oldRatio, e.newRatio));
+    return x === null || y === null ? null : agrees(x, y, FIGURE_TOLERANCE);
+  }
+  if (a.actionType === 'TICKER_CHANGE') {
+    return a.newSymbol && b.newSymbol ? a.newSymbol.toUpperCase() === b.newSymbol.toUpperCase() : null;
+  }
+  if (a.cashAmount == null || b.cashAmount == null) return null;
+  return agrees(a.cashAmount, b.cashAmount, FIGURE_TOLERANCE);
+}
+
+/**
+ * The stored event a report describes, out of the same symbol's events.
+ *
+ * Same ex-date to within a day, because feeds disagree by one. Under the same
+ * type that is enough: if the figures differ it is one event with a conflict,
+ * which a person resolves. Under a DIFFERENT type of the same family the
+ * figures must agree too. Yahoo files a 1:1 bonus as a 2-for-1 split, and
+ * those are one event; a split and a bonus that both went ex that day are two.
+ */
+export function findSameEvent<T extends EventFigures>(candidates: readonly T[], incoming: EventFigures): T | null {
+  const dateOf = (e: EventFigures) => e.exDate ?? e.effectiveDate;
+  const ranked = candidates
+    .filter((c) => typesThatMatch(incoming.actionType).includes(c.actionType))
+    .map((c) => ({ c, gap: dayGap(dateOf(c), dateOf(incoming)), same: c.actionType === incoming.actionType, agree: figuresAgree(c, incoming) }))
+    .filter(({ gap, same, agree }) => gap <= eventWindowDays(incoming.actionType) && (same ? incoming.actionType !== 'TICKER_CHANGE' || agree !== false : agree === true))
+    .sort((a, b) => Number(b.agree === true) - Number(a.agree === true) || Number(b.same) - Number(a.same) || a.gap - b.gap);
+  return ranked[0]?.c ?? null;
+}
+
 /**
  * Whether two normalised actions describe the same real-world event.
  *
@@ -185,10 +249,16 @@ export function toSourceReference(action: NormalizedCorporateAction): SourceRefe
     reference: action.sourceReference ?? null,
     fetchedAt: new Date().toISOString(),
     payload: {
+      actionType: action.actionType,
       oldRatio: action.oldRatio ?? null,
       newRatio: action.newRatio ?? null,
+      // What the ratio does to a share count, so a split and a bonus that
+      // describe the same event can be compared.
+      multiplier: shareMultiplier(action.actionType, action.oldRatio, action.newRatio),
       cashAmount: action.cashAmount ?? null,
-      recordDate: action.recordDate?.toISOString() ?? null,
+      // Yahoo gives no record date; its adapter repeats the ex-date. That must
+      // not read as a disagreement with a source that knows the real one.
+      recordDate: action.source === 'yahoo' ? null : action.recordDate?.toISOString() ?? null,
       exDate: action.exDate?.toISOString() ?? null,
       // A cash distribution's effective date IS its pay date. A source with no
       // pay date falls back to the ex-date, which says nothing about when the
@@ -232,14 +302,7 @@ export function mergeSources(
  * share of anyone's position. Flagging those would train the desk to dismiss
  * conflict warnings, which is worse than not raising them.
  */
-const MATERIAL_FIELDS = [
-  'oldRatio',
-  'newRatio',
-  'cashAmount',
-  'recordDate',
-  'effectiveDate',
-  'newSymbol',
-] as const;
+const MATERIAL_FIELDS = ['cashAmount', 'recordDate', 'effectiveDate', 'newSymbol'] as const;
 
 /**
  * Compares every source's reported payload and returns the fields they
@@ -255,6 +318,19 @@ export function detectConflicts(sources: SourceReference[]): SourceConflict[] {
 
   const conflicts: SourceConflict[] = [];
 
+  // Ratios are compared by what they do to a share count: 1:2 and 5:10 agree,
+  // and so do a 1:1 bonus and a 2-for-1 split.
+  const ratios = sources
+    .map((s) => ({ source: s.source, payload: s.payload ?? {}, multiplier: multiplierOf(s) }))
+    .filter((r): r is typeof r & { multiplier: number } => r.multiplier !== null);
+  if (ratios.some((r) => !agrees(r.multiplier, ratios[0].multiplier, FIGURE_TOLERANCE))) {
+    const sameBase = ratios.every((r) => r.payload.oldRatio === ratios[0].payload.oldRatio);
+    conflicts.push({
+      field: 'newRatio',
+      values: ratios.map((r) => ({ source: r.source, value: sameBase ? r.payload.newRatio : `${r.multiplier}×` })),
+    });
+  }
+
   for (const field of MATERIAL_FIELDS) {
     const reported = sources
       .map((s) => ({ source: s.source, value: s.payload?.[field] ?? null }))
@@ -262,14 +338,45 @@ export function detectConflicts(sources: SourceReference[]): SourceConflict[] {
 
     if (reported.length < 2) continue;
 
-    const distinct = new Set(reported.map((entry) => comparableValue(entry.value)));
-    if (distinct.size > 1) {
+    if (reported.some((entry) => !sameValue(entry.value, reported[0].value))) {
       conflicts.push({ field, values: reported });
     }
   }
 
   return conflicts;
 }
+
+/** A source's multiplier. Reports stored before the field existed were all splits. */
+function multiplierOf(s: SourceReference): number | null {
+  const p = s.payload ?? {};
+  if (typeof p.multiplier === 'number') return p.multiplier;
+  return shareMultiplier((p.actionType as CorporateActionType) ?? 'STOCK_SPLIT', p.oldRatio as number, p.newRatio as number);
+}
+
+/** Numbers within 0.5% and dates within a day are the same report, differently rounded. */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (typeof a === 'number' && typeof b === 'number') return agrees(a, b, FIGURE_TOLERANCE);
+  if (typeof a === 'string' && typeof b === 'string' && ISO_DATE.test(a) && ISO_DATE.test(b)) {
+    return dayGap(new Date(a), new Date(b)) <= 1;
+  }
+  return comparableValue(a) === comparableValue(b);
+}
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}/;
+
+/** True when a source has sent again exactly what is already on file, so there is nothing to record. */
+export function isRepeat(stored: readonly SourceReference[], incoming: SourceReference): boolean {
+  const prior = stored.find((s) => s.source === incoming.source);
+  if (!prior) return false;
+  const figures = (s: SourceReference) => JSON.stringify(Object.entries(s.payload ?? {}).sort(([a], [b]) => a.localeCompare(b)));
+  return figures(prior) === figures(incoming);
+}
+
+/** Recorded because our own holdings imply it, not because anyone reported it. */
+const INFERRED_SOURCES = new Set(['snapshot_inferred']);
+/** How many independent sources reported an event. */
+export const reportingSources = (sources: readonly SourceReference[]): number =>
+  new Set(sources.map((s) => s.source).filter((s) => !INFERRED_SOURCES.has(s))).size;
 
 /**
  * Normalises a value for equality comparison.
@@ -307,8 +414,9 @@ function comparableValue(value: unknown): string {
  *    threshold.
  *  - a missing effective or record date costs 10 each.
  *
- * Corroboration ADDS 5 (capped at 100) when two independent sources agree —
- * two feeds saying the same thing is genuinely stronger evidence than one.
+ * Corroboration ADDS 5 (capped at 100) when two independent sources agree, and
+ * never leaves the score below 90: two free feeds that agree are stronger
+ * evidence than one paid one.
  */
 export function calculateConfidence(input: {
   sources: SourceReference[];
@@ -328,9 +436,8 @@ export function calculateConfidence(input: {
 
   let score = SOURCE_TIERS[best.tier]?.confidence ?? 40;
 
-  const agreeing = new Set(input.sources.map((s) => s.source)).size;
-  if (agreeing >= 2 && (input.conflicts?.length ?? 0) === 0) {
-    score = Math.min(100, score + 5);
+  if (reportingSources(input.sources) >= 2 && (input.conflicts?.length ?? 0) === 0) {
+    score = Math.min(100, Math.max(score + 5, 90));
   }
 
   if (RATIO_TYPES.has(input.actionType)) {

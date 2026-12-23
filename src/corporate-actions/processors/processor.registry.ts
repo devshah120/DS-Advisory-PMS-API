@@ -15,6 +15,7 @@
 import { Injectable } from '@nestjs/common';
 import { CorporateActionType } from '@prisma/client';
 import { BonusProcessor } from './bonus.processor';
+import { BuybackProcessor } from './buyback.processor';
 import { DelistingProcessor } from './delisting.processor';
 import { DemergerProcessor } from './demerger.processor';
 import { DividendProcessor } from './dividend.processor';
@@ -39,6 +40,7 @@ export class ProcessorRegistry {
     tickerChange: TickerChangeProcessor,
     delisting: DelistingProcessor,
     demerger: DemergerProcessor,
+    buyback: BuybackProcessor,
   ) {
     this.registry = {
       // Forward and reverse splits are one calculation — see StockSplitProcessor.
@@ -74,6 +76,8 @@ export class ProcessorRegistry {
       // Lot-level cost apportionment from the record date, with an optional
       // parent rename. Separate from SPIN_OFF, which allocates no basis.
       DEMERGER: demerger,
+
+      BUYBACK: buyback,
     };
   }
 

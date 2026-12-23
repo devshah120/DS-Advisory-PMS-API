@@ -37,12 +37,14 @@ async function bootstrap() {
     credentials: true,
   });
 
-  // A year of trades is a few thousand rows. Only this route takes a body over
-  // Express's 100 kB default; the rest of the API keeps it. The wrapper matters:
+  // A year of trades is a few thousand rows, and an exchange's list of corporate
+  // actions as many. Only these routes take a body over Express's 100 kB default; the rest of the API keeps it. The wrapper matters:
   // Nest skips its own JSON parser for every route once it finds a middleware
   // named `jsonParser`, which is what json() returns.
   const importJson = json({ limit: '6mb' });
-  app.use('/api/imports/universal', (req: Request, res: Response, next: NextFunction) => importJson(req, res, next));
+  const largeJson = (req: Request, res: Response, next: NextFunction) => importJson(req, res, next);
+  app.use('/api/imports/universal', largeJson);
+  app.use('/api/corporate-actions-hub/csv', largeJson);
 
   app.useGlobalPipes(
     new ValidationPipe({

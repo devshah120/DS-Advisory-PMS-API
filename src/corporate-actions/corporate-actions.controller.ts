@@ -44,7 +44,7 @@ import {
 } from './dto/review-corporate-action.dto';
 import { ProcessorRegistry } from './processors/processor.registry';
 
-type AuthedRequest = {
+export type AuthedRequest = {
   user: Actor;
   ip?: string;
   headers: Record<string, string | string[] | undefined>;
@@ -316,7 +316,7 @@ function asDate(value: string | undefined): Date | undefined {
 }
 
 /** IP and user-agent for the audit trail, where the proxy passed them through. */
-function requestContext(req: AuthedRequest) {
+export function requestContext(req: AuthedRequest) {
   const forwarded = req.headers['x-forwarded-for'];
   const ip = Array.isArray(forwarded) ? forwarded[0] : (forwarded ?? req.ip);
   const agent = req.headers['user-agent'];

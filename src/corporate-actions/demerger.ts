@@ -44,6 +44,7 @@
 import type { CorporateAction, Market } from '@prisma/client';
 import { replayLots, type LotLedgerRow } from '../analytics/calculators/tax-lots';
 import { LOT_TRANSFER_TYPES, shareDelta } from '../analytics/calculators/flows';
+import { dec, sumOf, toNumber } from '../common/decimal';
 import { tradeDay } from './dividend-entitlement';
 import { normalize } from './ratio';
 import type { ValidationFinding } from './corporate-action.types';
@@ -355,15 +356,16 @@ export function planDemergerRows(input: {
   const { clientId, terms, date, reference } = input;
   const lots = input.lots.filter((l) => l.quantity > SHARE_EPSILON);
   const parentAfter = parentSymbolAfter(terms);
-  const pp = terms.parentCostPct / 100;
-  const rp = terms.resultingCostPct / 100;
+  const pp = dec(terms.parentCostPct).div(100);
+  const rp = dec(terms.resultingCostPct).div(100);
+  const costOf = (l: EveLot) => dec(l.quantity).mul(l.unitCost);
 
-  const eveShares = normalize(lots.reduce((s, l) => s + l.quantity, 0));
-  const eveCost = normalize(lots.reduce((s, l) => s + l.quantity * l.unitCost, 0));
+  const eveShares = toNumber(sumOf(lots.map((l) => l.quantity)));
+  const eveCost = toNumber(lots.reduce((s, l) => s.add(costOf(l)), dec(0)));
 
   // Resulting shares per lot, before any rounding.
-  const raw = lots.map((l) => l.quantity * terms.entitlementRatio);
-  const rawTotal = raw.reduce((s, q) => s + q, 0);
+  const raw = lots.map((l) => toNumber(dec(l.quantity).mul(terms.entitlementRatio)));
+  const rawTotal = toNumber(sumOf(raw));
   const wholeTotal = Math.floor(rawTotal + SHARE_EPSILON);
   const fractionalShares = normalize(rawTotal - wholeTotal);
 
@@ -416,7 +418,7 @@ export function planDemergerRows(input: {
   }
 
   lots.forEach((lot, i) => {
-    const lotCost = lot.quantity * lot.unitCost;
+    const lotCost = costOf(lot);
     const share = eveShares > 0 ? lot.quantity / eveShares : 0;
     const acquired = lot.acquiredOn.toISOString().slice(0, 10);
 
@@ -428,12 +430,12 @@ export function planDemergerRows(input: {
       price: null,
       amount: 0,
       date,
-      costBasis: normalize(lotCost * pp),
-      costFactor: pp * share,
+      costBasis: toNumber(lotCost.mul(pp)),
+      costFactor: pp.toNumber() * share,
       acquisitionDate: lot.acquiredOn,
       description:
         `Demerger cost apportionment: ${trim(lot.quantity)} ${parentAfter} acquired ${acquired} — ` +
-        `${terms.parentCostPct}% of cost ${trim(lot.unitCost)} = ${trim(lot.unitCost * pp)}/share`,
+        `${terms.parentCostPct}% of cost ${trim(lot.unitCost)} = ${trim(toNumber(pp.mul(lot.unitCost)))}/share`,
       reference,
     });
 
@@ -446,20 +448,20 @@ export function planDemergerRows(input: {
         price: null,
         amount: 0,
         date,
-        costBasis: normalize(lotCost * rp),
-        costFactor: rp * share,
+        costBasis: toNumber(lotCost.mul(rp)),
+        costFactor: rp.toNumber() * share,
         acquisitionDate: lot.acquiredOn,
         description:
           `Demerger allotment: ${trim(issued[i])} ${terms.resultingSymbol} for ${trim(lot.quantity)} ` +
           `${terms.parentSymbol} acquired ${acquired} (${ratioLabel}:1) — ${terms.resultingCostPct}% ` +
-          `of cost, ${trim(lotCost * rp)}; holding period from ${acquired}`,
+          `of cost, ${trim(toNumber(lotCost.mul(rp)))}; holding period from ${acquired}`,
         reference,
       });
     }
   });
 
   if (sellFraction) {
-    const cash = normalize(fractionalShares * terms.fractionCashPerShare!);
+    const cash = toNumber(dec(fractionalShares).mul(terms.fractionCashPerShare!));
     transactions.push({
       clientId,
       ticker: terms.resultingSymbol,
@@ -478,8 +480,8 @@ export function planDemergerRows(input: {
     });
   }
 
-  const parentCost = normalize(lots.reduce((s, l) => s + l.quantity * l.unitCost * pp, 0));
-  const resultingCost = normalize(lots.reduce((s, l) => s + l.quantity * l.unitCost * rp, 0));
+  const parentCost = toNumber(lots.reduce((s, l) => s.add(costOf(l).mul(pp)), dec(0)));
+  const resultingCost = toNumber(lots.reduce((s, l) => s.add(costOf(l).mul(rp)), dec(0)));
 
   const tolerance = Math.max(1e-6, eveCost * 1e-9);
   if (Math.abs(parentCost + resultingCost - eveCost) > tolerance) {

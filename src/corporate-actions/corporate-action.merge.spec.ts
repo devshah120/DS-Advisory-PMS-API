@@ -107,14 +107,14 @@ describe('CorporateActionService.ingest: merging a second source', () => {
         ({ ...existing, ...args.data }) as CorporateAction,
     );
     const create = jest.fn(async (): Promise<CorporateAction> => existing);
-    const findFirst = jest.fn(
-      async (_args: { where: Record<string, unknown> }): Promise<CorporateAction> => existing,
+    const findMany = jest.fn(
+      async (_args: { where: Record<string, unknown> }): Promise<CorporateAction[]> => [existing],
     );
     const prisma = {
       corporateAction: {
         // The fingerprints differ, so only the ex-date lookup can find it.
         findUnique: jest.fn(async (): Promise<CorporateAction | null> => null),
-        findFirst,
+        findMany,
         update,
         create,
       },
@@ -127,17 +127,17 @@ describe('CorporateActionService.ingest: merging a second source', () => {
       {} as never,
       audit as never,
     );
-    return { service, update, create, findFirst };
+    return { service, update, create, findMany };
   }
 
   it('merges Yahoo’s report into FMP’s action by ex-date instead of creating a second one', async () => {
-    const { service, update, create, findFirst } = harness(stored('PENDING_APPROVAL'));
+    const { service, update, create, findMany } = harness(stored('PENDING_APPROVAL'));
 
     const result = await service.ingest(yahooReport);
 
     expect(result).toMatchObject({ created: false, merged: true });
     expect(create).not.toHaveBeenCalled();
-    expect(findFirst.mock.calls[0][0].where).toMatchObject({ symbol: 'GM', actionType: 'DIVIDEND' });
+    expect(findMany.mock.calls[0][0].where).toMatchObject({ symbol: 'GM', actionType: { in: ['DIVIDEND', 'SPECIAL_DIVIDEND'] } });
     // Corroborated by a second source with no conflict.
     expect(update.mock.calls[0][0].data).toMatchObject({ hasConflict: false, confidenceScore: 95 });
   });
@@ -159,6 +159,29 @@ describe('CorporateActionService.ingest: merging a second source', () => {
     await service.ingest({ ...yahooReport, cashAmount: 0.36 });
 
     expect(update.mock.calls[0][0].data.status).toBeUndefined();
+  });
+
+  it('leaves a rejected action rejected when the feeds report it again', async () => {
+    const { service, update, create } = harness(stored('REJECTED'));
+    const result = await service.ingest(yahooReport);
+    expect(create).not.toHaveBeenCalled();
+    expect(result.action.status).toBe('REJECTED');
+    expect(update.mock.calls[0][0].data.status).toBeUndefined();
+  });
+
+  it('writes nothing when a source only repeats itself', async () => {
+    const { service, update } = harness(stored('PENDING_APPROVAL'));
+    expect(await service.ingest(fmpReport)).toMatchObject({ created: false, merged: true, changed: false });
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('keeps the figures a person checked, whatever a feed says later', async () => {
+    const { service, update } = harness({ ...stored('PENDING_APPROVAL'), approvedBy: 'user-1' } as CorporateAction);
+    await service.ingest({ ...yahooReport, cashAmount: 0.36 });
+    const data = update.mock.calls[0][0].data;
+    expect(data.cashAmount).toBeUndefined();
+    expect(data.status).toBeUndefined();
+    expect(data.hasConflict).toBe(false);
   });
 
   it('keeps a booked action’s own provenance and score when it never recorded its sources', async () => {

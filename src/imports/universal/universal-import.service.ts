@@ -431,7 +431,7 @@ export class UniversalImportService {
     }
     if (dto.rows.length === 0) throw new BadRequestException('Tick at least one row to import');
     return this.prisma.importBatch.create({
-      data: { userId: actor.id, fileName: dto.fileName, mode: dto.mode, presetName: dto.presetName ?? null, heldAtStart: {}, status: 'open' },
+      data: { userId: actor.id, fileName: dto.fileName, mode: dto.mode, presetName: dto.presetName ?? null, heldAtStart: {}, status: 'open', asOf: dto.asOf ? new Date(`${dto.asOf.slice(0, 10)}T00:00:00.000Z`) : null },
     });
   }
 

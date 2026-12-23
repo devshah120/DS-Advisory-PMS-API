@@ -44,7 +44,9 @@ export function confirmSplitByPrice(input: {
 
   const implied = eveClose / exClose;
   const off = Math.abs(Math.log(implied / multiplier));
-  const confirmed = off <= Math.log(tolerance);
+  // A small split (5-for-4) is within the band even if the price did not move,
+  // so the move must also look more like the split than like no split.
+  const confirmed = off <= Math.log(tolerance) && off < Math.abs(Math.log(implied));
   const fmt = (n: number) => (Math.round(n * 1000) / 1000).toString();
 
   return {

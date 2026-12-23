@@ -6,17 +6,14 @@
  *   npm run process:due-actions            dry run: what would book, and why not
  *   npm run process:due-actions -- --apply book them (CorporateActionScheduler.processDue)
  *
- * The dry run writes nothing. It reads the same gates processDue applies and,
- * for a single-source split, the same price check (split-confirmation.ts).
+ * The dry run writes nothing. It asks the scheduler for the same verdict.
  */
 import 'dotenv/config';
 import { NestFactory } from '@nestjs/core';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { CorporateActionsModule } from '../../corporate-actions/corporate-actions.module';
-import { CorporateActionService, EVE_SPLIT_TYPES } from '../../corporate-actions/corporate-action.service';
-import { CorporateActionScheduler, minimumConfidenceFor } from '../../corporate-actions/corporate-action.scheduler';
-import { HistoricalPriceService } from '../../historical-price/historical-price.service';
-import { confirmSplitByPrice } from '../../corporate-actions/split-confirmation';
+import { CorporateActionService } from '../../corporate-actions/corporate-action.service';
+import { CorporateActionScheduler } from '../../corporate-actions/corporate-action.scheduler';
 
 const OPEN = ['DETECTED', 'PENDING_VALIDATION', 'VALIDATED', 'PENDING_APPROVAL', 'APPROVED', 'FAILED'] as const;
 
@@ -35,8 +32,6 @@ async function main() {
       return;
     }
 
-    const prices = app.get(HistoricalPriceService);
-    const settings = await service.settings();
     const due = await prisma.corporateAction.findMany({
       where: { status: { in: [...OPEN] }, effectiveDate: { lte: new Date() } },
       orderBy: { effectiveDate: 'asc' },
@@ -45,24 +40,8 @@ async function main() {
     console.log(`\n${due.length} due action(s) — dry run\n`);
     for (const a of due) {
       const name = `${a.symbol} ${a.actionType} ${a.effectiveDate.toISOString().slice(0, 10)} (${a.id})`;
-      const minimum = minimumConfidenceFor(a.actionType, settings.minimumConfidenceScore);
-      let verdict = a.hasConflict ? 'WAITS: sources conflict' : a.confidenceScore >= minimum ? 'BOOKS' : '';
-
-      if (!verdict && EVE_SPLIT_TYPES.has(a.actionType)) {
-        const ex = a.exDate ?? a.effectiveDate;
-        const exDay = ex.toISOString().slice(0, 10);
-        const [eve, exc] = await Promise.all([
-          prices.resolveClose(a.symbol, new Date(ex.getTime() - 86_400_000)),
-          prices.resolveClose(a.symbol, ex),
-        ]);
-        const check = confirmSplitByPrice({
-          multiplier: a.oldRatio && a.newRatio ? a.newRatio / a.oldRatio : NaN,
-          eveClose: eve && eve.priceDate < exDay && eve.status === 'close' ? eve.price : null,
-          exClose: exc && exc.priceDate === exDay && exc.status === 'close' ? exc.price : null,
-        });
-        verdict = check.confirmed ? `BOOKS (${check.reason})` : `WAITS: ${check.reason}`;
-      }
-      if (!verdict) verdict = `WAITS: confidence ${a.confidenceScore} below ${minimum}`;
+      const { book, reason } = await app.get(CorporateActionScheduler).verdictFor(a, false);
+      const verdict = `${book ? 'BOOKS' : 'WAITS'}: ${reason}`;
 
       console.log(`${name}\n  ${verdict}`);
       if (verdict.startsWith('BOOKS')) {

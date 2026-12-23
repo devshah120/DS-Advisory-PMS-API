@@ -89,9 +89,9 @@ export function demergerLockReason(touch: LedgerTouch, demergers: readonly Demer
     }
   }
 
-  // A lot-transfer row with no booked action behind it is still engine data.
+  // A demerger, rename or merger row is engine data whichever action wrote it.
   if (LOT_TRANSFER_TYPES.has(touch.type)) {
-    return 'Demerger lot rows are written by the corporate-action engine and cannot be edited here.';
+    return 'Demerger, rename and merger lot rows are written by the corporate-action engine and cannot be edited here. Undo the action in the Corporate Actions Hub instead.';
   }
   return null;
 }

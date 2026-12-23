@@ -5,31 +5,27 @@
  * provider, normalises, deduplicates, validates, scores and stores them, then
  * books every stored action whose effective date has arrived.
  *
- * ── Processing is automatic (firm decision, 2026-11-18) ─────────────────────
+ * ── What books itself (user decision, 2026-12-24) ───────────────────────────
  *
- * PART 34 shipped with auto-processing OFF and a manual Review Center in front
- * of it. The firm dropped manual approval: nobody was approving, so no
- * dividend had ever been booked, and every client's return left out its
- * dividend income. Booking is now unconditional on the old
- * `caAutoProcessEnabled` toggle. The data-quality gates still apply, because
- * they protect the books rather than ask for consent: an action must pass
- * validation, carry no source conflict, meet the confidence threshold for its
- * type (75 for plain dividends, the general setting of 90 for everything
- * else; see minimumConfidenceFor), and have reached its effective date. One
- * that fails a gate stays unbooked and shows as "Not processed" in the Event
- * Center.
+ * Ordinary cash dividends, and splits confirmed by a second source or by the
+ * ex-date price move. Everything else waits in the Corporate Actions Hub for a
+ * person to press Apply. The rule is in auto-book.ts. It replaces the one of
+ * 2026-11-18, under which any due action booked itself once it scored 90.
  *
  * ── Why the universe is "what the firm holds", not "the whole market" ───────
  *
  * The detection universe is every ticker any client holds or watches. Pulling
  * a whole-market calendar and storing thousands of irrelevant actions would
- * bury the four that matter, and every stored action is a candidate for
- * automatic booking, so storing irrelevant ones would only add work and risk.
+ * bury the four that matter in the review queue.
  */
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../common/prisma/prisma.service';
-import { CorporateActionService, EVE_SPLIT_TYPES } from './corporate-action.service';
+import type { CorporateAction } from '@prisma/client';
+import { tradeDay } from './dividend-entitlement';
+import { autoBookVerdict } from './auto-book';
+import { CorporateActionService } from './corporate-action.service';
+import { CorporateActionSyncService } from './sync/corporate-action-sync.service';
 import { HistoricalPriceService } from '../historical-price/historical-price.service';
 import { confirmSplitByPrice } from './split-confirmation';
 import { CorporateActionAuditService } from './audit.service';
@@ -69,6 +65,7 @@ export class CorporateActionScheduler {
     @Inject(CORPORATE_ACTION_PROVIDERS)
     private providers: CorporateActionProvider[],
     private prices: HistoricalPriceService,
+    private hub: CorporateActionSyncService,
   ) {}
 
   /**
@@ -90,6 +87,9 @@ export class CorporateActionScheduler {
 
     this.logger.log(`Starting scheduled corporate-action sweep (hour ${currentHour} UTC)`);
     try {
+      // The Hub's sources first, so that a split two of them agree on can book
+      // in the same run.
+      await this.hub.run('ALL', { wait: true, scheduled: true });
       const result = await this.sweep();
       this.logger.log(
         `Sweep complete: ${result.created} new, ${result.merged} merged, ` +
@@ -156,33 +156,12 @@ export class CorporateActionScheduler {
 
       result.fetched = collected.length;
 
-      /**
-       * In-batch near-duplicate detection.
-       *
-       * Two providers reporting the same split with dates a day apart produce
-       * different fingerprints, so the database's unique index would let both
-       * through as separate actions. Flagging them here means the second is
-       * still stored (never silently dropped — see the dedupe note) but the
-       * validator's POSSIBLE_DUPLICATE check will block both from processing
-       * until a human resolves which is right.
-       */
-      for (const incoming of collected) {
-        try {
-          const { action, created } = await this.service.ingest(incoming);
-          if (created) result.created++;
-          else result.merged++;
-
-          const outcome = await this.service.validate(action.id);
-          if (outcome.valid) result.validated++;
-
-          const refreshed = await this.service.findOrThrow(action.id);
-          if (refreshed.hasConflict) result.conflicts++;
-        } catch (error) {
-          const message = `${incoming.symbol} ${incoming.actionType}: ${(error as Error).message}`;
-          result.errors.push(message);
-          this.logger.warn(`Ingest failed for ${message}`);
-        }
-      }
+      const stored = await this.service.ingestAll(collected);
+      result.created = stored.created;
+      result.merged = stored.merged;
+      result.validated = stored.validated;
+      result.conflicts = stored.conflicts;
+      result.errors.push(...stored.errors);
 
       // Booking runs over the STORED actions, not only the ones fetched above.
       // See processDue() for why the fetch window alone would miss most of them.
@@ -213,16 +192,22 @@ export class CorporateActionScheduler {
    * Oldest first, so that where two actions touch one name (a split, then a
    * dividend on the post-split shares) they apply in the order they happened.
    *
-   * FAILED actions are retried on every run. process() is all-or-nothing and
+   * FAILED actions that would book themselves are retried on every run. process() is all-or-nothing and
    * idempotent per client, so a retry cannot double-book. An action that failed
    * because the ledger was missing a split row books itself once the row is
    * added, without anyone needing to remember to re-run it.
    */
   async processDue(): Promise<{ processed: number; waiting: number; errors: string[] }> {
-    const settings = await this.service.settings();
     const now = new Date();
     const errors: string[] = [];
     let processed = 0;
+
+    // A run that was cut off (a restart, a lost connection) left its action
+    // claimed. Its transaction never committed, so it can be tried again.
+    await this.prisma.corporateAction.updateMany({
+      where: { status: 'PROCESSING', updatedAt: { lt: new Date(now.getTime() - 15 * 60_000) } },
+      data: { status: 'FAILED', notes: 'The last run was interrupted before it finished. Nothing was changed.' },
+    });
 
     const due = await this.prisma.corporateAction.findMany({
       where: {
@@ -237,24 +222,10 @@ export class CorporateActionScheduler {
     for (const action of due) {
       const name = `${action.symbol} ${action.actionType} (${action.id})`;
 
-      // Two sources disagreeing means one record is wrong. Booking either
-      // could be wrong, so a conflicted action waits for the data to be fixed.
-      if (action.hasConflict) {
-        errors.push(`${name}: sources conflict; not booked.`);
+      const verdict = await this.verdictFor(action);
+      if (!verdict.book) {
+        errors.push(`${name}: ${verdict.reason}; waiting in the Corporate Actions Hub.`);
         continue;
-      }
-      const minimum = minimumConfidenceFor(action.actionType, settings.minimumConfidenceScore);
-      if (action.confidenceScore < minimum) {
-        // A split's own price move is a second witness to it; see
-        // split-confirmation.ts. Only splits, because only their processor
-        // works from the ex-date eve and skips a split already keyed by hand.
-        const confirmed = EVE_SPLIT_TYPES.has(action.actionType)
-          ? await this.confirmSplitFromPrices(action, minimum)
-          : false;
-        if (!confirmed) {
-          errors.push(`${name}: confidence ${action.confidenceScore} is below ${minimum}; not booked.`);
-          continue;
-        }
       }
 
       try {
@@ -271,7 +242,7 @@ export class CorporateActionScheduler {
           await this.service.approve(action.id, SYSTEM_ACTOR);
         }
 
-        const run = await this.service.process(action.id, SYSTEM_ACTOR);
+        const run = await this.service.process(action.id, SYSTEM_ACTOR, undefined, { unattended: true });
         processed++;
         this.logger.log(`Booked ${name}: ${run.clientsProcessed} client(s)`);
       } catch (error) {
@@ -293,19 +264,47 @@ export class CorporateActionScheduler {
   }
 
   /**
-   * Lifts a single-source split to the booking bar when the market's own
-   * price move confirms the ratio, and records why either way: the outcome is
-   * written to the action's notes (the Event Center's "Not processed" row is
-   * otherwise unexplained) and to the audit log.
+   * Whether the daily run may book this action, and why not if it may not.
+   * Reads the price history for a split only one source reported; `record`
+   * keeps what that showed on the action, where the review queue displays it.
    */
-  private async confirmSplitFromPrices(
-    action: { id: string; symbol: string; exDate: Date | null; effectiveDate: Date; oldRatio: number | null; newRatio: number | null; confidenceScore: number },
-    minimum: number,
-  ): Promise<boolean> {
-    const exDate = action.exDate ?? action.effectiveDate;
-    const exDay = exDate.toISOString().slice(0, 10);
-    const multiplier = action.oldRatio && action.newRatio ? action.newRatio / action.oldRatio : NaN;
+  async verdictFor(action: CorporateAction, record = true): Promise<{ book: boolean; reason: string }> {
+    // Every book opens at the 30 June close, which already includes anything
+    // that went ex by then.
+    if (tradeDay(action.exDate ?? action.effectiveDate, action.market) <= OPENING_DAY) {
+      return { book: false, reason: 'It went ex before the books open' };
+    }
+    // A demerger was applied by hand and failed on one client's ledger. It is
+    // retried once that is fixed.
+    if (action.actionType === 'DEMERGER' && action.status === 'FAILED') return { book: true, reason: 'Retry' };
 
+    const siblings = await this.prisma.corporateAction.findMany({
+      where: { symbol: action.symbol, status: { notIn: ['REJECTED', 'CANCELLED'] } },
+    });
+    const verdict = autoBookVerdict(action, siblings);
+    if (verdict.book === true) return { book: true, reason: 'Ordinary dividend or confirmed split' };
+    if (verdict.book === false) return { book: false, reason: verdict.reason };
+
+    const check = await this.checkPriceMove(action);
+    const reason = `Reported by one source; ${check.reason}`;
+    if (record) {
+      await this.prisma.corporateAction.update({ where: { id: action.id }, data: { notes: reason } });
+      if (check.confirmed) {
+        await this.audit.record({
+          corporateActionId: action.id,
+          action: 'PRICE_CONFIRMED',
+          actor: SYSTEM_ACTOR,
+          after: { implied: check.implied },
+          reason,
+        });
+      }
+    }
+    return { book: check.confirmed, reason };
+  }
+
+  private async checkPriceMove(action: CorporateAction) {
+    const exDate = action.exDate ?? action.effectiveDate;
+    const exDay = tradeDay(exDate, action.market);
     let eveClose: number | null = null;
     let exClose: number | null = null;
     try {
@@ -320,28 +319,7 @@ export class CorporateActionScheduler {
     } catch (error) {
       this.logger.warn(`Price check for ${action.symbol} split failed: ${(error as Error).message}`);
     }
-
-    const check = confirmSplitByPrice({ multiplier, eveClose, exClose });
-    const note = `Single-source split; ${check.reason}.`;
-
-    if (check.confirmed) {
-      await this.prisma.corporateAction.update({
-        where: { id: action.id },
-        data: { confidenceScore: Math.max(action.confidenceScore, minimum), notes: note },
-      });
-      await this.audit.record({
-        corporateActionId: action.id,
-        action: 'PRICE_CONFIRMED',
-        actor: SYSTEM_ACTOR,
-        before: { confidenceScore: action.confidenceScore },
-        after: { confidenceScore: Math.max(action.confidenceScore, minimum), eveClose, exClose, implied: check.implied },
-        reason: note,
-      });
-      return true;
-    }
-
-    await this.prisma.corporateAction.update({ where: { id: action.id }, data: { notes: `${note} Waiting for a second source or a manual check.` } });
-    return false;
+    return confirmSplitByPrice({ multiplier: action.oldRatio && action.newRatio ? action.newRatio / action.oldRatio : NaN, eveClose, exClose });
   }
 
   /**
@@ -390,49 +368,8 @@ const OPEN_STATUSES = [
   'FAILED',
 ] as const;
 
-/**
- * The confidence a plain cash dividend needs before it books itself (user
- * decision, 2026-11-18).
- *
- * 75 is what a dividend reported by Yahoo alone scores (SECONDARY_API tier).
- * Yahoo is the only provider that covers most of the book: the FMP plan
- * refuses anything older than about 25 days and most non-mega-cap symbols.
- * Under the general 90 gate, almost every dividend the firm's clients
- * receive would therefore never be booked.
- *
- * Dividends can take the lower bar because their processing is safe against a
- * wrong count. Entitlement is worked back to the ex-date eve, and a split that
- * is missing from the ledger blocks the run rather than being guessed at.
- */
-const DIVIDEND_MINIMUM_CONFIDENCE = 75;
-
-/**
- * Only these types take the dividend bar. Everything else keeps the general
- * setting (default 90):
- * - Ratio actions (STOCK_SPLIT, REVERSE_SPLIT, BONUS_ISSUE, STOCK_DIVIDEND,
- *   RIGHTS_ISSUE, SPIN_OFF). A wrong ratio multiplies positions, so a single
- *   secondary source is not enough on its own. Splits (not bonuses) may still
- *   book below the bar when the ex-date price move confirms the ratio: their
- *   processor works from the ex-date eve, skips a split keyed by hand, and
- *   blocks a holding already split by hand (see confirmSplitFromPrices).
- * - RETURN_OF_CAPITAL, because it rewrites cost basis.
- * - CASH_DISTRIBUTION, because it is unclassified until someone decides what
- *   the payment actually is.
- */
-const DIVIDEND_GATE_TYPES: ReadonlySet<string> = new Set(['DIVIDEND', 'SPECIAL_DIVIDEND']);
-
-/**
- * The confidence an action of this type needs to book itself.
- *
- * For dividends it is the LOWER of the two bars, so a firm that drops the
- * general setting below 75 never ends up holding dividends to a stricter
- * standard than splits.
- */
-export function minimumConfidenceFor(actionType: string, generalMinimum: number): number {
-  return DIVIDEND_GATE_TYPES.has(actionType)
-    ? Math.min(generalMinimum, DIVIDEND_MINIMUM_CONFIDENCE)
-    : generalMinimum;
-}
+/** The books open on this close. See JUN30_REBASE_DATE. */
+const OPENING_DAY = '2026-06-30';
 
 /**
  * The actor recorded for scheduler-driven approvals.

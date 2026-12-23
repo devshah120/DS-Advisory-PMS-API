@@ -122,7 +122,9 @@ export class StockSplitProcessor implements CorporateActionProcessor {
     // Keyed by hand already: applying it again would compound the split.
     if (entitlement.recorded) return unchanged('SKIPPED', `Split ${entitlement.recorded}; left as recorded.`);
 
-    const eveShares = entitlement.shares;
+    // A bonus with the same ex-date that is already booked compounds with this
+    // split, so its shares are split too.
+    const eveShares = normalize(entitlement.shares + (entitlement.siblingShares ?? 0));
     const result = applyRatio({
       quantityBefore: eveShares,
       averageCostBefore: holding.averageCost,
@@ -229,6 +231,7 @@ export class StockSplitProcessor implements CorporateActionProcessor {
         cashImpact: result.cashInLieu,
         currency: holding.clientCurrency,
         fractionalShares: result.fractionalShares,
+        entitledShares: eveShares,
         basisReduction: basisOut,
         status: 'READY',
         note:

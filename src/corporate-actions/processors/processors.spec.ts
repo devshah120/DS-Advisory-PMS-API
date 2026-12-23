@@ -28,6 +28,8 @@ const SETTINGS: ProcessorSettings = {
   cashInLieuPolicy: 'MARKET_PRICE',
 };
 
+const BOUGHT = new Date('2024-05-01T00:00:00.000Z');
+
 function action(overrides: Partial<CorporateAction> = {}): CorporateAction {
   return {
     id: 'ca1',
@@ -101,12 +103,20 @@ function context(
   // A split is applied to the shares held on the ex-date eve, which
   // CorporateActionService attaches. These scenarios hold the same quantity
   // then as now unless a test says otherwise.
-  const isSplit = ca.actionType === 'STOCK_SPLIT' || ca.actionType === 'REVERSE_SPLIT';
+  const isSplit = ['STOCK_SPLIT', 'REVERSE_SPLIT', 'BONUS_ISSUE', 'STOCK_DIVIDEND'].includes(ca.actionType);
+  // One lot, bought at the holding's average cost, unless a test gives its own.
+  const oneLot = (h: AffectedHolding) => ({
+    lots: [{ quantity: h.quantity, unitCost: h.averageCost, acquiredOn: BOUGHT }],
+    shares: h.quantity, date: ca.effectiveDate, status: 'OK' as const, notes: [] as string[],
+  });
+  const moves = ['TICKER_CHANGE', 'MERGER', 'ACQUISITION'].includes(ca.actionType);
   return {
     action: ca,
     holdings: isSplit
       ? holdings.map((h) => ({ ...h, entitlement: h.entitlement ?? { shares: h.quantity, status: 'OK' as const, notes: [] } }))
-      : holdings,
+      : moves
+        ? holdings.map((h) => ({ ...h, transfer: h.transfer ?? oneLot(h) }))
+        : holdings,
     settings,
     tx: {} as ProcessorContext['tx'],
     runReference: 'test-run',
@@ -399,7 +409,7 @@ describe('DividendProcessor — PART 45 Tests 6 and 7', () => {
     expect(change.transactions[0].amount).toBe(75);
     expect(change.impact.cashImpact).toBe(75);
     expect(change.transactions[0].description).toBe(
-      'Dividend $0.25/share on 400 shares of AAPL: gross $100.00, withholding 25% $25.00, net $75.00',
+      'Dividend $0.25/share on 400 shares of AAPL: gross $100.00, withholding 25% $25.00, net $75.00. Estimated: reconcile with the broker statement',
     );
   });
 
@@ -535,22 +545,19 @@ describe('TickerChangeProcessor — PART 45 Test 8 (PART 19/20/21)', () => {
     expect(change.impact.cashImpact).toBe(0);
   });
 
-  it('Test 8: creates no economic position — no shares and no cash on the row', () => {
-    const [change] = processor.plan(context([holding({ ticker: 'ABC' })], rename));
-    const [tx] = change.transactions;
+  it('Test 8: moves the lots to the new symbol with their cost and purchase date, and no cash', () => {
+    const [change] = processor.plan(context([holding({ ticker: 'ABC', quantity: 100, averageCost: 50 })], rename));
+    const [out, back] = change.transactions;
 
-    expect(tx.type).toBe('TICKER_CHANGE');
-    expect(tx.quantity).toBeNull();
-    expect(tx.amount).toBe(0);
+    expect(change.transactions.every((t) => t.type === 'TICKER_CHANGE' && t.amount === 0)).toBe(true);
+    expect(out).toMatchObject({ ticker: 'ABC', quantity: -100, costBasis: -5000 });
+    expect(back).toMatchObject({ ticker: 'XYZ', quantity: 100, costBasis: 5000, costFactor: 1, acquisitionDate: BOUGHT });
   });
 
-  it('Test 8: the marker row records the OLD symbol so history stays readable', () => {
-    const [change] = processor.plan(context([holding({ ticker: 'ABC' })], rename));
-
-    expect(change.transactions[0].description).toContain('ABC');
-    expect(change.transactions[0].description).toContain('XYZ');
-    // New rows use the new symbol.
-    expect(change.transactions[0].ticker).toBe('XYZ');
+  it('merges into the new symbol when the client already holds it', () => {
+    const [change] = processor.plan(context([holding({ ticker: 'ABC', quantity: 100, averageCost: 50, holdsTarget: true })], rename));
+    expect(change.holdingUpdate).toMatchObject({ quantity: 0 });
+    expect(change.newHolding).toMatchObject({ ticker: 'XYZ', quantity: 100, averageCost: 50 });
   });
 
   it('handles a company name change without renaming the ticker', () => {
@@ -568,7 +575,8 @@ describe('TickerChangeProcessor — PART 45 Test 8 (PART 19/20/21)', () => {
     );
 
     expect(change.holdingUpdate!.company).toBe('Meta Platforms Inc');
-    expect(change.holdingUpdate!.ticker).toBe('FB');
+    // Left out of the update, so the symbol stays as it is.
+    expect(change.holdingUpdate!.ticker).toBeUndefined();
   });
 });
 
@@ -635,7 +643,7 @@ describe('MergerProcessor (PART 18)', () => {
           oldRatio: null,
           newRatio: null,
           newSymbol: 'NEW',
-          details: { exchangeRatio: 0.75, cashPerShare: 10 },
+          details: { exchangeRatio: 0.75, cashPerShare: 10, cashCostPct: 20 },
         }),
       ),
     );
@@ -658,7 +666,7 @@ describe('MergerProcessor (PART 18)', () => {
           oldRatio: null,
           newRatio: null,
           newSymbol: 'NEW',
-          details: { exchangeRatio: 0.75, cashPerShare: 10 },
+          details: { exchangeRatio: 0.75, cashPerShare: 10, cashCostPct: 20 },
         }),
       ),
     );

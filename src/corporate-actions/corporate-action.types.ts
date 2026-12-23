@@ -143,6 +143,19 @@ export interface ClientImpact {
    */
   basisReduction?: number;
 
+  /** Shares the entitlement was measured on. */
+  entitledShares?: number;
+  /** Cash before tax, the tax withheld, and the rate it was withheld at (percent). */
+  gross?: number;
+  withheld?: number;
+  withholdingPct?: number;
+  /** The position received in another security. */
+  received?: { symbol: string; quantity: number; averageCost: number };
+  /** A person must judge this before including the client. */
+  caution?: string;
+  /** The client had this action and it was undone. */
+  undone?: boolean;
+
   /** 'READY' before processing, then the ledger status afterwards. */
   status: string;
   errorMessage?: string | null;
@@ -159,6 +172,8 @@ export interface CorporateActionPreview {
   /** Display form, e.g. '2:1' — already inverted for reading (see ratio.ts). */
   ratioLabel: string | null;
 
+  /** Clients who already have this action, and so are not in `clients`. */
+  appliedClients: number;
   affectedClients: number;
   sharesBefore: number;
   sharesAfter: number;

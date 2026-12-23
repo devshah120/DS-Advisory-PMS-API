@@ -25,19 +25,20 @@ export const SHARE_COUNT_ACTIONS: TransactionType[] = [
   'BONUS',
   'REVERSE_SPLIT',
   'SPINOFF',
-  'MERGER',
-  'ACQUISITION',
   'DELISTING_SETTLEMENT',
 ];
 
 /**
  * Rows that move a LOT — shares AND their cost — without moving money: a
- * demerger's legs. Unlike SHARE_COUNT_ACTIONS they carry basis (`costBasis`),
+ * demerger's legs, a rename, a share exchange. Unlike SHARE_COUNT_ACTIONS they carry basis (`costBasis`),
  * so the replay cannot treat them as a bare quantity delta.
  */
 export const LOT_TRANSFER_ACTIONS: TransactionType[] = [
   'DEMERGER_COST_ADJUSTMENT',
   'DEMERGER_ALLOTMENT',
+  'TICKER_CHANGE',
+  'MERGER',
+  'ACQUISITION',
 ];
 
 /** Every row type that moves a position's quantity or cost. */

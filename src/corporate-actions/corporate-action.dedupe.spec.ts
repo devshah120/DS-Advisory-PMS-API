@@ -8,6 +8,7 @@ import type { CorporateActionType } from '@prisma/client';
 import {
   calculateConfidence,
   detectConflicts,
+  findSameEvent,
   fingerprintOf,
   isNearDuplicate,
   isSameEvent,
@@ -333,5 +334,44 @@ describe('confidence scoring (PART 33)', () => {
       ],
     });
     expect(low).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe('findSameEvent: one event, reported apart', () => {
+  const on = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
+  const event = (over: object = {}) => ({ actionType: 'STOCK_SPLIT' as const, exDate: on('2026-09-03'), effectiveDate: on('2026-09-03'), oldRatio: 1, newRatio: 2, ...over });
+
+  it('matches an ex-date one day either side, and not two', () => {
+    expect(findSameEvent([event()], event({ exDate: on('2026-09-02') }))).not.toBeNull();
+    expect(findSameEvent([event()], event({ exDate: on('2026-09-04') }))).not.toBeNull();
+    expect(findSameEvent([event()], event({ exDate: on('2026-09-05') }))).toBeNull();
+  });
+
+  it('matches equal ratios however they are written, and a bonus filed as a split', () => {
+    expect(findSameEvent([event()], event({ oldRatio: 5, newRatio: 10 }))).not.toBeNull();
+    expect(findSameEvent([event()], { ...event({ oldRatio: 1, newRatio: 1 }), actionType: 'BONUS_ISSUE' })).not.toBeNull();
+    // A split and a different bonus on one day are two events.
+    expect(findSameEvent([event()], { ...event({ oldRatio: 1, newRatio: 3 }), actionType: 'BONUS_ISSUE' })).toBeNull();
+  });
+
+  it('matches one dividend given two amounts, so that it becomes a conflict and not a second payment', () => {
+    const dividend = (cashAmount: number) => ({ actionType: 'DIVIDEND' as const, exDate: on('2026-09-03'), effectiveDate: on('2026-09-20'), cashAmount });
+    expect(findSameEvent([dividend(0.5)], dividend(0.7))).not.toBeNull();
+  });
+});
+
+describe('agreement within 0.5%', () => {
+  const report = (source: string, cashAmount: number) => toSourceReference({ symbol: 'IBM', actionType: 'DIVIDEND', exDate: new Date('2026-08-10'), effectiveDate: new Date('2026-08-10'), cashAmount, source, tier: 'SECONDARY_API' });
+
+  it('raises two agreeing free sources to high confidence', () => {
+    const sources = [report('yahoo', 1.68), report('alphavantage', 1.684)];
+    expect(detectConflicts(sources)).toEqual([]);
+    expect(calculateConfidence({ sources, actionType: 'DIVIDEND', cashAmount: 1.68, recordDate: new Date('2026-08-10'), effectiveDate: new Date('2026-08-10') })).toBeGreaterThanOrEqual(90);
+  });
+
+  it('flags a wider gap, naming both figures', () => {
+    expect(detectConflicts([report('yahoo', 1.68), report('alphavantage', 1.7)])).toEqual([
+      { field: 'cashAmount', values: [{ source: 'yahoo', value: 1.68 }, { source: 'alphavantage', value: 1.7 }] },
+    ]);
   });
 });

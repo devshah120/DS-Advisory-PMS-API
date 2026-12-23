@@ -1,31 +1,17 @@
 /**
- * Rights issues — PART 16.
+ * Rights issues.
  *
- * ── What this processor deliberately does NOT do ────────────────────────────
- *
- * It does not subscribe. PART 16 is explicit — "do NOT automatically subscribe
- * unless the user explicitly enables automatic subscription" — and that
- * instruction is worth more than it first appears: subscribing spends the
- * client's money at a price the manager may not want to pay, on a security
- * they may be trying to exit. A rights issue is an OPTION granted to the
- * holder, and an engine that exercised options on a client's behalf overnight
- * would be making investment decisions.
- *
- * So this records the ENTITLEMENT and stops. The rights sit on the ledger as a
- * RIGHTS_ENTITLEMENT row carrying no cash and no shares, which is exactly what
- * an unexercised right is worth to the portfolio's accounting until someone
- * decides. Subscription is a separate, explicitly-invoked action
- * (`subscribe()` on the service), which writes the RIGHTS_SUBSCRIPTION row
- * that does move cash and shares.
+ * A right is an offer, and taking it up spends the client's money, so this
+ * never subscribes on its own. For a client with no shares entered it records
+ * the entitlement alone: a row with no shares and no cash. Where a quantity
+ * was entered, those shares are bought at the subscription price. That is a
+ * purchase like any other, with its own date and cost.
  */
 import { Injectable } from '@nestjs/common';
+import { dec, toMoney } from '../../common/decimal';
 import { normalize, rightsEntitlement } from '../ratio';
-import {
-  AffectedHolding,
-  CorporateActionProcessor,
-  PlannedClientChange,
-  ProcessorContext,
-} from './processor.interface';
+import { cash, numberOrNull, trim, unchanged, unchangedImpact } from './planned';
+import type { AffectedHolding, CorporateActionProcessor, PlannedClientChange, ProcessorContext } from './processor.interface';
 
 @Injectable()
 export class RightsIssueProcessor implements CorporateActionProcessor {
@@ -33,69 +19,73 @@ export class RightsIssueProcessor implements CorporateActionProcessor {
 
   plan(context: ProcessorContext): PlannedClientChange[] {
     const { action } = context;
-
     const details = (action.details ?? {}) as Record<string, unknown>;
-    const subscriptionRatio = numberOrNull(details.subscriptionRatio);
-    const subscriptionPrice = numberOrNull(details.subscriptionPrice);
-
-    if (subscriptionRatio === null || subscriptionRatio <= 0) {
-      throw new Error(
-        `${action.symbol} RIGHTS_ISSUE: subscriptionRatio is missing or non-positive. ` +
-          'Validation must run before processing.',
-      );
+    // Rights per share held: "1 for every 10" is 0.1.
+    const ratio = numberOrNull(details.subscriptionRatio);
+    if (ratio === null || ratio <= 0) {
+      throw new Error(`${action.symbol} RIGHTS_ISSUE: subscriptionRatio is missing or non-positive. Validation must run before processing.`);
     }
-
-    /**
-     * `subscriptionRatio` is normalised at ingest to RIGHTS PER SHARE HELD —
-     * "1 right for every 10 shares" is 0.1. Feeds quote it both ways, and
-     * normalising at the boundary keeps one convention inside the engine (the
-     * same discipline as spin-off distribution ratios).
-     */
+    const price = numberOrNull(details.subscriptionPrice);
     return context.holdings
       .filter((h) => Math.abs(h.quantity) > 1e-9)
-      .map((holding) => this.planOne(holding, context, subscriptionRatio, subscriptionPrice));
+      .map((holding) => this.planOne(holding, context, ratio, price));
   }
 
-  private planOne(
-    holding: AffectedHolding,
-    context: ProcessorContext,
-    subscriptionRatio: number,
-    subscriptionPrice: number | null,
-  ): PlannedClientChange {
-    const { action, runReference } = context;
+  private planOne(holding: AffectedHolding, context: ProcessorContext, ratio: number, price: number | null): PlannedClientChange {
+    const { action, runReference, elections = {} } = context;
+    if (holding.entitlement?.status === 'BLOCKED') return unchanged(holding, 'BLOCKED', holding.entitlement.notes.join(' '));
 
-    // rightsEntitlement takes (new, for) — here "1 right per 1/ratio shares".
-    const { rights, fractional } = rightsEntitlement(holding.quantity, subscriptionRatio, 1);
-
-    const currency = action.currency ?? holding.clientCurrency;
-    const cost = subscriptionPrice !== null ? normalize(rights * subscriptionPrice) : null;
-
+    const eveShares = holding.entitlement?.shares ?? holding.quantity;
+    const currency = holding.clientCurrency;
+    // rightsEntitlement takes (new, for): here "ratio rights per 1 share".
+    const { rights, fractional } = rightsEntitlement(eveShares, ratio, 1);
     const details = (action.details ?? {}) as Record<string, unknown>;
-    const window = [details.subscriptionStart, details.subscriptionEnd]
-      .filter(Boolean)
-      .map((d) => String(d).slice(0, 10))
-      .join(' to ');
+    const window = [details.subscriptionStart, details.subscriptionEnd].filter(Boolean).map((d) => String(d).slice(0, 10)).join(' to ');
+    const base = { ...unchangedImpact(holding, 'READY', null), fractionalShares: fractional, entitledShares: eveShares };
+    const at = price === null ? '' : ` at ${cash(price, currency)} per share`;
+
+    const taken = elections[holding.clientId] ?? 0;
+    if (taken > 0) {
+      if (price === null) return unchanged(holding, 'BLOCKED', 'The subscription price is not set.');
+      const cost = toMoney(dec(taken).mul(price));
+      const quantity = normalize(holding.quantity + taken);
+      const averageCost = normalize((holding.quantity * holding.averageCost + cost) / quantity);
+      const marketValue = normalize(quantity * holding.currentPrice);
+      return {
+        impact: {
+          ...base,
+          quantityAfter: quantity,
+          averageCostAfter: averageCost,
+          marketValueAfter: marketValue,
+          cashImpact: -cost,
+          // A purchase adds to cost rather than taking from it.
+          basisReduction: -cost,
+          note: `${trim(taken)} rights shares bought${at}, of ${rights} offered.`,
+        },
+        transactions: [
+          {
+            clientId: holding.clientId,
+            ticker: holding.ticker,
+            type: 'BUY',
+            quantity: taken,
+            price,
+            amount: cost,
+            date: action.paymentDate ?? action.effectiveDate,
+            description: `Rights issue: ${trim(taken)} ${holding.ticker} taken up${at}`,
+            reference: runReference,
+          },
+        ],
+        holdingUpdate: { holdingId: holding.holdingId, quantity, averageCost, marketValue },
+        newHolding: null,
+      };
+    }
 
     return {
       impact: {
-        clientId: holding.clientId,
-        clientName: holding.clientName,
-        symbol: holding.ticker,
-        // An entitlement changes nothing about the position it derives from.
-        quantityBefore: holding.quantity,
-        quantityAfter: holding.quantity,
-        averageCostBefore: holding.averageCost,
-        averageCostAfter: holding.averageCost,
-        marketValueBefore: holding.marketValue,
-        marketValueAfter: holding.marketValue,
-        // No cash moves until the client actually subscribes.
-        cashImpact: 0,
-        currency,
-        fractionalShares: fractional,
-        status: 'READY',
+        ...base,
         note:
           `${rights} right(s) entitled` +
-          (cost !== null ? `; ${formatMoney(cost, currency)} to take up in full` : '') +
+          (price !== null ? `; ${cash(rights * price, currency)} to take up in full` : '') +
           (window ? `; subscription window ${window}` : '') +
           '. Not subscribed — requires explicit instruction.',
       },
@@ -104,41 +94,20 @@ export class RightsIssueProcessor implements CorporateActionProcessor {
           clientId: holding.clientId,
           ticker: holding.ticker,
           type: 'RIGHTS_ENTITLEMENT',
-          // Rights are not shares. Recording them in `quantity` would let the
-          // reconstruction replay add them to the share count, inventing a
-          // position the client does not own.
+          // Rights are not shares: a quantity here would be replayed as a holding.
           quantity: null,
-          price: subscriptionPrice,
-          // No money has moved; an entitlement is an option, not a purchase.
+          price,
           amount: 0,
           date: action.exDate ?? action.effectiveDate,
           description:
-            `Rights issue entitlement — ${rights} right(s) on ${trim(holding.quantity)} shares of ` +
-            `${holding.ticker}` +
-            (subscriptionPrice !== null
-              ? ` at ${formatMoney(subscriptionPrice, currency)} per share`
-              : '') +
+            `Rights issue entitlement — ${rights} right(s) on ${trim(eveShares)} shares of ${holding.ticker}${at}` +
             (fractional > 1e-9 ? `; ${trim(fractional)} fractional right lapsed` : '') +
             '. Unexercised.',
           reference: runReference,
         },
       ],
-      // The underlying position is untouched.
       holdingUpdate: null,
       newHolding: null,
     };
   }
-}
-
-function numberOrNull(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function formatMoney(value: number, currency: string): string {
-  const symbol = currency === 'INR' ? '₹' : currency === 'USD' ? '$' : '';
-  return `${symbol}${normalize(value)}`;
-}
-
-function trim(n: number): string {
-  return Number.isInteger(n) ? String(n) : String(normalize(n));
 }

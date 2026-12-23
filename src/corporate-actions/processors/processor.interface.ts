@@ -22,6 +22,7 @@ import { CorporateAction, Prisma } from '@prisma/client';
 import { ClientImpact } from '../corporate-action.types';
 import type { Eligibility } from '../dividend-entitlement';
 import type { DemergerEligibility } from '../demerger';
+import type { TransferEligibility } from '../lot-transfer';
 
 /**
  * The Prisma client inside an interactive transaction. Everything a processor
@@ -68,6 +69,11 @@ export interface AffectedHolding {
   /** Fraction withheld at source from this client's dividends (0.25 = 25%). 0 when not flagged. */
   dividendWithholdingRate?: number;
 
+  /** Renames and mergers only: the open lots that move to the new symbol. */
+  transfer?: TransferEligibility;
+  /** True when the client already holds the symbol the lots move to. */
+  holdsTarget?: boolean;
+
   /**
    * Demergers only: the parent's FIFO lots on the eve of the record date, and
    * the client's existing ledger rows in the symbols the scheme touches, so
@@ -86,6 +92,11 @@ export interface ProcessorContext {
   holdings: AffectedHolding[];
   settings: ProcessorSettings;
   tx: TxClient;
+  /**
+   * Rights and buybacks: whole shares each client took up, or had accepted, by
+   * client id. A client who is missing took no part.
+   */
+  elections?: Readonly<Record<string, number>>;
   /** Stamped on every Transaction row so a run's writes can be found together. */
   runReference: string;
 }
@@ -146,6 +157,8 @@ export interface PlannedHoldingUpdate {
   averageCost: number;
   /** Recomputed at the holding's current price so the book stays consistent. */
   marketValue: number;
+  /** Gain realised by a sale the action made, added to what the holding already shows. */
+  realizedPnL?: number;
   /** Set only by a ticker/name change. */
   ticker?: string;
   company?: string;

@@ -28,6 +28,9 @@
  * chances to get one calculation wrong.
  */
 
+import type { CorporateActionType } from '@prisma/client';
+import { dec, toNumber } from '../common/decimal';
+
 /** How a fractional remainder is disposed of. Mirrors AppSetting.caFractionalSharePolicy. */
 export type FractionalSharePolicy = 'RETAIN' | 'CASH_IN_LIEU' | 'ROUND_DOWN';
 
@@ -95,7 +98,31 @@ export function normalize(value: number): number {
  */
 export function ratioMultiplier(oldRatio: number, newRatio: number): number {
   assertUsableRatio(oldRatio, newRatio);
-  return newRatio / oldRatio;
+  return toNumber(dec(newRatio).div(oldRatio));
+}
+
+/** Types whose ratio counts ADDITIONAL shares rather than what each share becomes. */
+export const ADDITIVE_RATIO_TYPES: ReadonlySet<CorporateActionType> = new Set<CorporateActionType>([
+  'BONUS_ISSUE',
+  'STOCK_DIVIDEND',
+]);
+
+/**
+ * Shares after, per share before, whichever convention the type stores: 2 for
+ * a 2-for-1 split and for a 1:1 bonus alike. This is the one figure two
+ * sources can be compared on, since Yahoo reports an Indian bonus as a split.
+ * Null when there is no usable ratio.
+ */
+export function shareMultiplier(
+  actionType: CorporateActionType,
+  oldRatio: number | null | undefined,
+  newRatio: number | null | undefined,
+): number | null {
+  if (!oldRatio || !newRatio || !(oldRatio > 0) || !(newRatio > 0) || !Number.isFinite(oldRatio) || !Number.isFinite(newRatio)) {
+    return null;
+  }
+  const ratio = dec(newRatio).div(oldRatio);
+  return toNumber(ADDITIVE_RATIO_TYPES.has(actionType) ? ratio.add(1) : ratio);
 }
 
 /**
@@ -135,7 +162,7 @@ export function applyRatio(input: RatioInput): RatioResult {
 
   assertUsableRatio(oldRatio, newRatio);
 
-  const totalCostBefore = normalize(quantityBefore * averageCostBefore);
+  const totalCostBefore = toNumber(dec(quantityBefore).mul(averageCostBefore));
 
   // A closed or empty position is untouched by a ratio action. Returning early
   // avoids a 0/0 average cost below.
@@ -150,13 +177,13 @@ export function applyRatio(input: RatioInput): RatioResult {
     };
   }
 
-  const multiplier = newRatio / oldRatio;
-  const rawQuantity = normalize(quantityBefore * multiplier);
+  // Multiplied before dividing, so 3 shares at 7:3 are exactly 7.
+  const rawQuantity = toNumber(dec(quantityBefore).mul(newRatio).div(oldRatio));
 
   // The fraction is what a whole-share-only broker could not issue. Computed
   // against the RAW result, before any policy is applied.
   const wholeQuantity = Math.floor(rawQuantity + EPSILON);
-  const fractionalShares = normalize(rawQuantity - wholeQuantity);
+  const fractionalShares = toNumber(dec(rawQuantity).sub(wholeQuantity));
 
   let quantityAfter = rawQuantity;
   let totalCostAfter = totalCostBefore;
@@ -168,8 +195,8 @@ export function applyRatio(input: RatioInput): RatioResult {
     // Cost carried by the fraction, at the post-action average cost. Derived
     // from the ratio of the fraction to the raw quantity so it needs no
     // separate per-share figure and cannot disagree with one.
-    const costOfFraction = normalize(totalCostBefore * (fractionalShares / rawQuantity));
-    totalCostAfter = normalize(totalCostBefore - costOfFraction);
+    const costOfFraction = dec(totalCostBefore).mul(fractionalShares).div(rawQuantity);
+    totalCostAfter = toNumber(dec(totalCostBefore).sub(costOfFraction));
 
     if (policy === 'CASH_IN_LIEU') {
       // Market price where we have one, average cost otherwise — see RatioInput.
@@ -179,14 +206,14 @@ export function applyRatio(input: RatioInput): RatioResult {
           : rawQuantity > 0
             ? totalCostBefore / rawQuantity
             : 0;
-      cashInLieu = normalize(fractionalShares * perShare);
+      cashInLieu = toNumber(dec(fractionalShares).mul(perShare));
     }
     // ROUND_DOWN: basis is removed with the shares, but no cash is paid. The
     // fraction is still reported on the ledger row.
   }
 
   const averageCostAfter =
-    Math.abs(quantityAfter) < EPSILON ? 0 : normalize(totalCostAfter / quantityAfter);
+    Math.abs(quantityAfter) < EPSILON ? 0 : toNumber(dec(totalCostAfter).div(quantityAfter));
 
   return {
     quantityAfter: normalize(quantityAfter),
@@ -214,7 +241,7 @@ export function bonusShares(
   bonusFor: number,
 ): number {
   assertUsableRatio(bonusFor, bonusNew);
-  return normalize(quantityBefore * (bonusNew / bonusFor));
+  return toNumber(dec(quantityBefore).mul(bonusNew).div(bonusFor));
 }
 
 /**
@@ -230,7 +257,7 @@ export function rightsEntitlement(
   rightsFor: number,
 ): { rights: number; fractional: number } {
   assertUsableRatio(rightsFor, rightsNew);
-  const raw = normalize(quantityBefore * (rightsNew / rightsFor));
+  const raw = toNumber(dec(quantityBefore).mul(rightsNew).div(rightsFor));
   const whole = Math.floor(raw + EPSILON);
   return { rights: whole, fractional: normalize(raw - whole) };
 }

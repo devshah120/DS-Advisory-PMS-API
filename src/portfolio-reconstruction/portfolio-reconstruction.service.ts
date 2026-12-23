@@ -521,8 +521,6 @@ export class PortfolioReconstructionService {
       case 'BONUS':
       case 'REVERSE_SPLIT':
       case 'SPINOFF':
-      case 'MERGER':
-      case 'ACQUISITION':
       case 'DELISTING_SETTLEMENT': {
         /**
          * Corporate actions change share count, not cash or cost basis total —
@@ -530,11 +528,8 @@ export class PortfolioReconstructionService {
          * module already records a bonus/split entry, and how the Corporate
          * Action Engine's processors write every share-moving row).
          *
-         * Negative deltas are expected and correct: a reverse split, a merger
-         * closing the outgoing position, and a delisting all reduce the count.
-         * A merger's incoming leg arrives as a separate positive row stamped
-         * with the NEW ticker, which is why this one branch handles both sides
-         * without needing to know which is which.
+         * Negative deltas are expected and correct: a reverse split and a
+         * delisting both reduce the count.
          *
          * Cost basis total is deliberately untouched for all of these. That is
          * what preserves the economic value of the position through a split
@@ -543,7 +538,7 @@ export class PortfolioReconstructionService {
          * Action Engine's schema note.
          *
          * A row for a ticker this replay has not seen creates the position at
-         * zero cost. That is the spin-off and merger case: the client received
+         * zero cost. That is the spin-off case: the client received
          * shares they never bought, and until the issuer publishes a basis
          * allocation, zero is the honest figure rather than an invented one.
          */
@@ -566,9 +561,13 @@ export class PortfolioReconstructionService {
       }
 
       case 'DEMERGER_COST_ADJUSTMENT':
-      case 'DEMERGER_ALLOTMENT': {
+      case 'DEMERGER_ALLOTMENT':
+      case 'TICKER_CHANGE':
+      case 'MERGER':
+      case 'ACQUISITION': {
         /**
-         * A demerger moves lots, and no cash. The closing row (negative) takes
+         * A demerger moves lots, and no cash. So do a rename and a share
+         * exchange, which write the same rows under their own types. The closing row (negative) takes
          * the parent's shares out with THIS replay's basis for them, which for
          * a bulk-import client is the 30-June close, not the tax cost the row
          * was written with. That figure is held per action, and each reopening
@@ -679,14 +678,12 @@ export class PortfolioReconstructionService {
         return 0;
 
       case 'RIGHTS_ENTITLEMENT':
-      case 'TICKER_CHANGE':
       case 'CORPORATE_ACTION':
         /**
          * Deliberately inert.
          *
          * RIGHTS_ENTITLEMENT records an OPTION the client holds, not shares
-         * they own — adding its figure to a quantity would invent a position.
-         * TICKER_CHANGE is a relabelling with no economic content. Bare
+         * they own — adding its figure to a quantity would invent a position. Bare
          * CORPORATE_ACTION rows are explanatory (a basis reallocation note),
          * and any cash they carry is booked by the specific row beside them.
          *

@@ -27,8 +27,6 @@ import { checkDemergerTerms, demergerTermsOf } from './demerger';
 /** Actions that must name a target security to mean anything. */
 const REQUIRES_NEW_SYMBOL: ReadonlySet<CorporateActionType> = new Set([
   'SPIN_OFF',
-  'MERGER',
-  'ACQUISITION',
   'TICKER_CHANGE',
   'DEMERGER',
 ] as CorporateActionType[]);
@@ -323,7 +321,8 @@ export class CorporateActionValidator {
     if (
       oldRatio === newRatio &&
       Number.isFinite(oldRatio ?? NaN) &&
-      action.actionType !== 'BONUS_ISSUE'
+      action.actionType !== 'BONUS_ISSUE' &&
+      action.actionType !== 'STOCK_DIVIDEND'
     ) {
       findings.push({
         code: 'RATIO_IS_IDENTITY',
@@ -405,11 +404,18 @@ export class CorporateActionValidator {
   // ── Target security ───────────────────────────────────────────────────────
 
   private checkTargetSecurity(action: CorporateAction): ValidationFinding[] {
-    if (!REQUIRES_NEW_SYMBOL.has(action.actionType)) return [];
+    const merger = action.actionType === 'MERGER' || action.actionType === 'ACQUISITION';
+    if (action.actionType === 'BUYBACK' && !((action.cashAmount ?? 0) > 0)) {
+      return [{ code: 'BUYBACK_PRICE_MISSING', severity: 'ERROR', field: 'cashAmount', message: 'A buyback needs the price paid per share.' }];
+    }
+    if (!merger && !REQUIRES_NEW_SYMBOL.has(action.actionType)) return [];
 
     const findings: ValidationFinding[] = [];
+    // A merger paid only in cash leaves the holder with no new security.
+    const exchanged = readNumber(action.details, 'exchangeRatio') ?? 0;
 
     if (!action.newSymbol?.trim()) {
+      if (merger && exchanged <= 0) return this.checkMergerTerms(action);
       findings.push({
         code: 'NEW_SYMBOL_MISSING',
         severity: 'ERROR',
@@ -427,7 +433,12 @@ export class CorporateActionValidator {
       });
     }
 
-    if (action.actionType === 'MERGER' || action.actionType === 'ACQUISITION') {
+    return merger ? [...findings, ...this.checkMergerTerms(action)] : findings;
+  }
+
+  private checkMergerTerms(action: CorporateAction): ValidationFinding[] {
+    const findings: ValidationFinding[] = [];
+    {
       const exchangeRatio = readNumber(action.details, 'exchangeRatio');
       const cashPerShare = readNumber(action.details, 'cashPerShare');
       // A merger may be all-stock, all-cash, or both — but not neither.
@@ -439,6 +450,17 @@ export class CorporateActionValidator {
           message:
             'A merger needs an exchange ratio, a cash-per-share figure, or both — ' +
             'otherwise holders receive nothing for their shares.',
+        });
+      }
+      const pct = readNumber(action.details, 'cashCostPct');
+      if ((exchangeRatio ?? 0) > 0 && (cashPerShare ?? 0) > 0 && !(pct !== null && pct > 0 && pct < 100)) {
+        findings.push({
+          code: 'MERGER_COST_SPLIT_MISSING',
+          severity: 'ERROR',
+          field: 'details.cashCostPct',
+          message:
+            'Shares and cash together need the percent of cost the cash part covers. It is in the ' +
+            "issuer's Form 8937 or scheme document.",
         });
       }
     }
@@ -524,8 +546,12 @@ export class CorporateActionValidator {
           lte: new Date(action.effectiveDate.getTime() + windowMs),
         },
       },
-      select: { id: true, effectiveDate: true, status: true, source: true },
-    });
+      select: { id: true, exDate: true, effectiveDate: true, status: true, source: true },
+    }).then((rows) =>
+      // Two dividends can share a pay date. They are one event only if they
+      // went ex together.
+      rows.filter((r) => !r.exDate || !action.exDate || Math.abs(dayGap(r.exDate, action.exDate)) <= 1),
+    );
 
     if (near.length === 0) return [];
 

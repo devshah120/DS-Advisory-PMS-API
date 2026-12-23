@@ -31,6 +31,7 @@
  */
 import { Injectable } from '@nestjs/common';
 import { bonusShares, normalize } from '../ratio';
+import { unchanged } from './planned';
 import {
   AffectedHolding,
   CorporateActionProcessor,
@@ -72,9 +73,7 @@ export class BonusProcessor implements CorporateActionProcessor {
       );
     }
 
-    return context.holdings
-      .filter((h) => Math.abs(h.quantity) > 1e-9)
-      .map((holding) => this.planOne(holding, context, bonusNew, bonusFor));
+    return context.holdings.map((holding) => this.planOne(holding, context, bonusNew, bonusFor));
   }
 
   private planOne(
@@ -85,7 +84,21 @@ export class BonusProcessor implements CorporateActionProcessor {
   ): PlannedClientChange {
     const { action, settings, runReference } = context;
 
-    const rawAdditional = bonusShares(holding.quantity, bonusNew, bonusFor);
+    // Bonus shares go to whoever held at the close before the ex-date, never on
+    // today's holding: shares bought since came without the bonus.
+    const { entitlement } = holding;
+    if (!entitlement) {
+      throw new Error(
+        `${action.symbol} ${action.actionType}: no ex-date entitlement for ${holding.clientName}. ` +
+          'CorporateActionService must attach it before planning.',
+      );
+    }
+    if (entitlement.status === 'BLOCKED') return unchanged(holding, 'BLOCKED', entitlement.notes.join(' '));
+    if (entitlement.recorded) return unchanged(holding, 'SKIPPED', `Bonus ${entitlement.recorded}; left as recorded.`);
+
+    // A split with the same ex-date that is already booked compounds with this.
+    const eveShares = normalize(entitlement.shares + (entitlement.siblingShares ?? 0));
+    const rawAdditional = bonusShares(eveShares, bonusNew, bonusFor);
 
     // Bonus shares are issued whole; a fraction arises when the holding is not
     // a clean multiple of the bonus denominator (105 shares on a 1:10 bonus).
@@ -121,8 +134,7 @@ export class BonusProcessor implements CorporateActionProcessor {
         date: action.effectiveDate,
         description:
           `${label} bonus issue — ${trim(wholeAdditional)} shares of ${holding.ticker} received, ` +
-          `${trim(holding.quantity)} → ${trim(quantityAfter)}, ` +
-          `average cost ${trim(holding.averageCost)} → ${trim(averageCostAfter)}`,
+          `on ${trim(eveShares)} held on the ex-date eve`,
         reference: runReference,
       });
     }
@@ -153,30 +165,37 @@ export class BonusProcessor implements CorporateActionProcessor {
         clientName: holding.clientName,
         symbol: holding.ticker,
         quantityBefore: holding.quantity,
-        quantityAfter,
+        quantityAfter: holding.holdingId ? quantityAfter : 0,
         averageCostBefore: holding.averageCost,
-        averageCostAfter,
+        averageCostAfter: holding.holdingId ? averageCostAfter : 0,
         marketValueBefore: holding.marketValue,
         marketValueAfter,
         cashImpact: cashInLieu,
         currency: holding.clientCurrency,
         fractionalShares,
+        // The bonus is free, so no cost leaves with a fraction settled in cash.
+        basisReduction: 0,
+        entitledShares: eveShares,
         status: 'READY',
         note:
-          fractionalShares > 1e-9
-            ? `${trim(fractionalShares)} fractional entitlement ` +
-              (settings.fractionalSharePolicy === 'CASH_IN_LIEU'
-                ? 'settled in cash'
-                : 'dropped — bonus shares are issued whole')
-            : null,
+          [
+            fractionalShares > 1e-9
+              ? `${trim(fractionalShares)} fractional entitlement ` +
+                (settings.fractionalSharePolicy === 'CASH_IN_LIEU'
+                  ? 'settled in cash'
+                  : 'dropped — bonus shares are issued whole')
+              : null,
+            holding.holdingId ? null : 'Sold out since the ex-date; bonus row written so later sales reconcile.',
+            ...entitlement.notes,
+          ]
+            .filter(Boolean)
+            .join(' ') || null,
       },
       transactions,
-      holdingUpdate: {
-        holdingId: holding.holdingId,
-        quantity: quantityAfter,
-        averageCost: averageCostAfter,
-        marketValue: marketValueAfter,
-      },
+      // A former holder has no Holding row to move; the ledger row is enough.
+      holdingUpdate: holding.holdingId
+        ? { holdingId: holding.holdingId, quantity: quantityAfter, averageCost: averageCostAfter, marketValue: marketValueAfter }
+        : null,
       newHolding: null,
     };
   }

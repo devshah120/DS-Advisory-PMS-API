@@ -5,6 +5,8 @@ import { AuditService } from '../../audit/audit.service';
 import { displaySymbol, Market } from '../../common/market-scope';
 import { Actor, clientWhere } from '../../common/ownership-scope';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { LOT_TRANSFER_TYPES } from '../../analytics/calculators/flows';
+import { CORPORATE_ACTION_BATCH } from '../../corporate-actions/applied-batch';
 import { assertLedgerWritesAllowed } from '../../corporate-actions/demerger-lock';
 import { POSITION_MOVING_TYPES, istDay, replayLots } from '../../holdings/ledger-replay';
 import { retryOnConflict } from './import-change-recorder.service';
@@ -66,7 +68,8 @@ export class ImportHistoryService {
     const byId = new Map(mine.map((c) => [c.id, c]));
     const wanted = query.clientIds?.length ? query.clientIds.filter((id) => byId.has(id)) : [...byId.keys()];
     const found = await this.prisma.importBatch.findMany({
-      where: { clientIds: { hasSome: wanted } },
+      // A corporate action's batches are listed and undone in its own hub.
+      where: { clientIds: { hasSome: wanted }, mode: { not: CORPORATE_ACTION_BATCH } },
       select: LIGHT,
       orderBy: { createdAt: 'desc' },
     });
@@ -159,28 +162,7 @@ export class ImportHistoryService {
     const batch = await this.batchFor(id, actor);
     const done = await retryOnConflict(() =>
       this.prisma.$transaction(
-        async (db) => {
-          // First, so that two undos, or an undo and an import still running,
-          // cannot both go ahead.
-          const { count } = await db.importBatch.updateMany({
-            where: { id: batch.id, status: { in: UNDOABLE_STATUSES } },
-            data: { status: 'rolled_back', rolledBackAt: new Date() },
-          });
-          if (count === 0) throw new ConflictException('This import is already rolled back');
-
-          const { check, changes, live } = await this.assess(batch, db);
-          if (check.conflicts.length) throw new ConflictException(check.conflicts);
-          if (changes.length === 0) throw new ConflictException('This import changed nothing, so there is nothing to undo');
-
-          const inserted = (type: Change['entityType']) => changes.filter((c) => c.entityType === type && c.changeType === 'inserted').map((c) => c.entityId);
-          const { count: removed } = await db.transaction.deleteMany({ where: { id: { in: inserted('transaction') } } });
-          await db.holding.deleteMany({ where: { id: { in: inserted('holding') } } });
-          for (const c of changes) {
-            if (c.changeType === 'inserted') continue;
-            await db.holding.update({ where: { id: c.entityId }, data: restoredHolding(c.before!, c.after, live.get(c.entityId)!) });
-          }
-          return { removed, holdingsRemoved: check.counts.opened, restored: check.counts.updated, reopened: check.counts.closed };
-        },
+        (db) => this.rollbackIn(db, batch),
         // Mongo itself ends a transaction at 60 seconds.
         { timeout: 55_000, maxWait: 10_000 },
       ),
@@ -196,6 +178,40 @@ export class ImportHistoryService {
       summary: `Undid import #${shortId(batch.id)} ${batch.fileName}: ${done.removed} transactions removed, ${done.restored} holdings restored, ${done.reopened} reopened`,
     });
     return { id: batch.id, ...done };
+  }
+
+  /** What undoing one batch would do. For the corporate action hub, whose batches are not reachable by id here. */
+  async checkIn(db: Db, id: string): Promise<UndoCheck> {
+    return (await this.assess(await this.light(db, id), db)).check;
+  }
+
+  /** Undoes one batch inside the caller's transaction. */
+  async rollbackIn(db: Db, target: Batch | string) {
+    const batch = typeof target === 'string' ? await this.light(db, target) : target;
+    // First, so that two undos, or an undo and an import still running,
+    // cannot both go ahead.
+    const { count } = await db.importBatch.updateMany({
+      where: { id: batch.id, status: { in: UNDOABLE_STATUSES } },
+      data: { status: 'rolled_back', rolledBackAt: new Date() },
+    });
+    if (count === 0) throw new ConflictException('This import is already rolled back');
+
+    const { check, changes, live } = await this.assess(batch, db);
+    if (check.conflicts.length) throw new ConflictException(check.conflicts);
+    if (changes.length === 0) throw new ConflictException('This import changed nothing, so there is nothing to undo');
+
+    const inserted = (type: Change['entityType']) => changes.filter((c) => c.entityType === type && c.changeType === 'inserted').map((c) => c.entityId);
+    const { count: removed } = await db.transaction.deleteMany({ where: { id: { in: inserted('transaction') } } });
+    await db.holding.deleteMany({ where: { id: { in: inserted('holding') } } });
+    for (const c of changes) {
+      if (c.changeType === 'inserted') continue;
+      await db.holding.update({ where: { id: c.entityId }, data: restoredHolding(c.before!, c.after, live.get(c.entityId)!) });
+    }
+    return { removed, holdingsRemoved: check.counts.opened, restored: check.counts.updated, reopened: check.counts.closed };
+  }
+
+  private light(db: Db, id: string): Promise<Batch> {
+    return db.importBatch.findUniqueOrThrow({ where: { id }, select: LIGHT });
   }
 
   private async assess(batch: Batch, db: Db): Promise<{ check: UndoCheck; changes: Change[]; live: Map<string, RowJson> }> {
@@ -242,11 +258,12 @@ export class ImportHistoryService {
     });
     const newer = await db.importBatch.findMany({
       where: { id: { in: [...new Set(overlapping.map((o) => o.batchId))] }, status: { in: UNDOABLE_STATUSES }, createdAt: { gt: batch.createdAt } },
-      select: { id: true, fileName: true },
+      select: { id: true, fileName: true, mode: true },
       orderBy: { createdAt: 'desc' },
     });
     for (const b of newer) {
-      conflicts.push(`A newer import (#${shortId(b.id)} / ${b.fileName}) modified these rows. Undo that newer import first to keep balances accurate.`);
+      if (b.mode === CORPORATE_ACTION_BATCH) conflicts.push(`${b.fileName} was applied to these holdings afterwards. Undo it first, in the Corporate Actions Hub.`);
+      else conflicts.push(`A newer import (#${shortId(b.id)} / ${b.fileName}) modified these rows. Undo that newer import first to keep balances accurate.`);
     }
     const newerIds = new Set(newer.map((b) => b.id));
     const explained = new Set(overlapping.filter((o) => newerIds.has(o.batchId)).map((o) => o.entityId));
@@ -282,9 +299,19 @@ export class ImportHistoryService {
     const gone = booked.filter((c) => !live.has(c.entityId)).length;
     if (gone) warnings.push(`${gone} imported transaction${gone === 1 ? ' was' : 's were'} already deleted by hand.`);
 
+    // A rename is undone by giving the holding its old symbol back.
+    for (const c of holdings) {
+      if (!c.before || c.before.ticker === c.after.ticker) continue;
+      if (await db.holding.count({ where: { clientId: c.clientId, ticker: c.before.ticker } })) {
+        conflicts.push(`${displaySymbol(c.before.ticker)} has been bought again since, so ${displaySymbol(c.after.ticker)} cannot take that symbol back. Move those trades first.`);
+      }
+    }
+
     /* 3. A demerger was booked on these lots */
     try {
-      await assertLedgerWritesAllowed(db as never, ledger);
+      // The lot rows a corporate action wrote are locked to everything but its own undo.
+      const ownLots = batch.mode === CORPORATE_ACTION_BATCH;
+      await assertLedgerWritesAllowed(db as never, ledger.filter((t) => !ownLots || !LOT_TRANSFER_TYPES.has(t.type)));
     } catch (error) {
       conflicts.push((error as Error).message);
     }
@@ -363,6 +390,7 @@ export class ImportHistoryService {
       this.prisma.client.count({ where: { AND: [clientWhere(actor), { id: { in: ids } }] } }),
     ]);
     if (!batch || mine === 0 || mine !== existing) throw new NotFoundException('Import not found');
+    if (batch.mode === CORPORATE_ACTION_BATCH) throw new ConflictException('This is a corporate action. Undo it in the Corporate Actions Hub.');
     return batch;
   }
 }

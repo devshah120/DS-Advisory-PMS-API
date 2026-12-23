@@ -117,6 +117,13 @@ const INDEXES: IndexSpec[] = [
     name: 'transactions_corporateActionId_idx',
   },
 
+  // ── Corporate Actions Hub ─────────────────────────────────────────────────
+  // Quota rows and filing alerts are keyed on _id, so uniqueness needs no index.
+  { collection: 'api_quota_usage', keys: { provider: 1, usageDate: 1 }, name: 'api_quota_usage_provider_usageDate_idx' },
+  { collection: 'filing_alerts', keys: { status: 1, filingDate: 1 }, name: 'filing_alerts_status_filingDate_idx' },
+  { collection: 'filing_alerts', keys: { symbol: 1 }, name: 'filing_alerts_symbol_idx' },
+  { collection: 'import_batches', keys: { corporateActionId: 1 }, name: 'import_batches_corporateActionId_idx' },
+
   // ── instrument_profiles (security master, PART 46) ────────────────────────
   { collection: 'instrument_profiles', keys: { isin: 1 }, name: 'instrument_profiles_isin_idx' },
 ];

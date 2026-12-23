@@ -87,7 +87,11 @@ export class DividendProcessor implements CorporateActionProcessor {
 
     const isReturnOfCapital = action.actionType === 'RETURN_OF_CAPITAL';
     const isFormerHolder = holding.holdingId === '';
-    const blocked = entitlement.status === 'BLOCKED';
+    // A dividend declared in another currency is not the cash that arrived.
+    const foreign = !!action.currency && action.currency !== holding.clientCurrency;
+    const recorded = entitlement.recorded;
+    const blocked = !recorded && (entitlement.status === 'BLOCKED' || foreign);
+    const booked = !blocked && !recorded;
     const shares = entitlement.shares;
 
     const withholdingRate = WITHHELD_TYPES.has(action.actionType)
@@ -99,7 +103,11 @@ export class DividendProcessor implements CorporateActionProcessor {
     const paymentDate = action.paymentDate ?? action.effectiveDate;
 
     const notes = [...entitlement.notes];
-    if (isFormerHolder) {
+    if (recorded) notes.unshift(`Dividend ${recorded}.`);
+    else if (foreign) notes.push(`Declared in ${action.currency}. Enter the amount per share in ${holding.clientCurrency} before applying it.`);
+    if (recorded) {
+      // Nothing is paid, so how the figure was reached does not matter.
+    } else if (isFormerHolder) {
       notes.push(`Held ${trim(shares)} shares on the ex-date; the position has since been closed.`);
     } else if (Math.abs(shares - holding.quantity) > 1e-9) {
       notes.push(
@@ -107,7 +115,7 @@ export class DividendProcessor implements CorporateActionProcessor {
       );
     }
 
-    const transactions: PlannedTransaction[] = blocked
+    const transactions: PlannedTransaction[] = !booked
       ? []
       : [
           {
@@ -129,7 +137,7 @@ export class DividendProcessor implements CorporateActionProcessor {
               (withheld > 0
                 ? `: gross ${formatCash(gross, currency)}, withholding ` +
                   `${normalize(withholdingRate * 100)}% ${formatCash(withheld, currency)}, ` +
-                  `net ${formatCash(net, currency)}`
+                  `net ${formatCash(net, currency)}. Estimated: reconcile with the broker statement`
                 : '') +
               (isReturnOfCapital ? ' (reduces cost basis)' : ''),
             reference: runReference,
@@ -151,7 +159,7 @@ export class DividendProcessor implements CorporateActionProcessor {
      */
     let averageCostAfter = holding.averageCost;
     let basisReduction: number | undefined;
-    const adjustBasis = isReturnOfCapital && !isFormerHolder && !blocked;
+    const adjustBasis = isReturnOfCapital && !isFormerHolder && booked;
 
     if (isReturnOfCapital && isFormerHolder) {
       notes.push(
@@ -202,11 +210,15 @@ export class DividendProcessor implements CorporateActionProcessor {
         averageCostAfter,
         marketValueBefore: holding.marketValue,
         marketValueAfter,
-        cashImpact: blocked ? 0 : net,
+        cashImpact: booked ? net : 0,
         currency,
         fractionalShares: 0,
+        entitledShares: shares,
+        gross: booked ? gross : 0,
+        withheld: booked ? withheld : 0,
+        withholdingPct: normalize(withholdingRate * 100),
         ...(basisReduction !== undefined ? { basisReduction } : {}),
-        status: blocked ? 'BLOCKED' : 'READY',
+        status: recorded ? 'SKIPPED' : blocked ? 'BLOCKED' : 'READY',
         note: notes.length > 0 ? notes.join(' ') : null,
       },
       transactions,
