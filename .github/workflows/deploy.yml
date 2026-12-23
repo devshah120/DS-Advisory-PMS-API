@@ -1,0 +1,113 @@
+name: API CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  deploy:
+    needs: check
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    # One deploy at a time, and never one cut off half-way.
+    concurrency:
+      group: deploy-api
+      cancel-in-progress: false
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT }}
+          command_timeout: 30m
+          # Deploys exactly the commit that was tested above.
+          script: |
+            set -Eeuo pipefail
+            export GIT_TERMINAL_PROMPT=0
+            cd /var/www/DS-Advisory-PMS-API
+            NEW=${{ github.sha }}
+            OLD=$(git rev-parse HEAD)
+            REINSTALLED=false
+            RESTARTED=false
+            PORT=$(sed -n 's/^PORT=//p' .env | tail -1 | tr -d "\"'\r ")
+
+            # The frontend deploys to this server too. Build one at a time.
+            exec 9>/tmp/orbit360-deploy.lock
+            flock 9
+
+            # Only this app: the server hosts others. 9>&- keeps pm2 off the lock.
+            restart() { pm2 restart ds-pms-api --update-env 9>&-; }
+
+            # Any HTTP answer, a 404 included, means the API started.
+            answers() {
+              for _ in $(seq 45); do
+                if curl -s -o /dev/null --max-time 5 "http://127.0.0.1:${PORT:-5000}/api"; then return 0; fi
+                sleep 2
+              done
+              return 1
+            }
+
+            # Any failure puts the previous version back and turns the run red.
+            restore() {
+              trap - ERR
+              set +e
+              echo "DEPLOY FAILED. Putting $OLD back."
+              git reset --hard "$OLD"
+              if $REINSTALLED; then npm ci --include=dev; else npx prisma generate; fi
+              if [ -d dist-old ]; then rm -rf dist; mv dist-old dist; fi
+              if $RESTARTED; then
+                restart
+                answers && echo "The previous version is running again." || echo "THE PREVIOUS VERSION DID NOT START. Check: pm2 logs ds-pms-api"
+              fi
+              exit 1
+            }
+
+            # Edits made to tracked files on the server are saved, then replaced.
+            if ! git diff --quiet HEAD; then
+              mkdir -p "$HOME/deploy-backups"
+              git diff --binary HEAD > "$HOME/deploy-backups/api-$(date +%F-%H%M%S).patch"
+            fi
+
+            git fetch origin main
+            rm -rf dist-old
+            if [ -d dist ]; then cp -a dist dist-old; fi
+            trap restore ERR
+
+            git reset --hard "$NEW"
+            # Only when dependencies changed: npm ci empties node_modules.
+            if [ ! -d node_modules ] || ! git diff --quiet "$OLD" "$NEW" -- package-lock.json; then
+              REINSTALLED=true
+              npm ci --include=dev
+            fi
+            npm run build
+            [ -f dist/main.js ]
+
+            RESTARTED=true
+            restart
+            sleep 3
+            answers
+
+            trap - ERR
+            rm -rf dist-old
+            pm2 save 9>&-
+            echo "Live: $(git log -1 --format='%h %s')"

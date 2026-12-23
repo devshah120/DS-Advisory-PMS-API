@@ -101,4 +101,11 @@ npm run dev                 # http://localhost:5000/api, with watch mode
 
 ## Deployment
 
+Every push to `main` runs `.github/workflows/deploy.yml`: the tests and a build on GitHub, then, only if they pass, the deploy on the server over SSH. A pull request runs the checks without deploying. If the install, the build or the restart fails, the previous version is put back and the run shows red.
+
+- **Repository secrets:** `SERVER_HOST`, `SERVER_USER`, `SERVER_SSH_KEY` and `SERVER_PORT`. All four are required.
+- **Going back:** open an earlier green run under Actions and choose "Re-run all jobs". It deploys that run's commit.
+- **Not automatic:** database indexes. When a change adds one, run its `scripts/create-*-indexes.ts` on the server.
+- **Both repositories changed?** Push the API first and wait for its run to finish, then push the frontend.
+
 `Dockerfile` builds a Node 20 Alpine image with a Python virtualenv for the CAS extractor (`casparser`, `pdfplumber`), runs `npm run build`, and starts `node dist/main`. Provide the environment variables above, and keep `PORT` consistent with the exposed port.
