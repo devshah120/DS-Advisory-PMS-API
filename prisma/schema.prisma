@@ -2293,8 +2293,10 @@ model ImportBatch {
   mode       String
   presetName String?
   clientIds  String[] @default([])
-  /// 'OPEN' while its requests run, then 'DONE'.
-  status     String   @default("OPEN")
+  /// 'open' while its requests run (and for good, if one of them failed), then
+  /// 'completed'. 'rolled_back' once undone; the batch itself is never deleted.
+  status     String   @default("completed")
+  rolledBackAt DateTime?
 
   imported Int @default(0)
   skipped  Int @default(0)
@@ -2312,6 +2314,36 @@ model ImportBatch {
 
   @@index([userId, createdAt])
   @@map("import_batches")
+}
+
+/// What one import did to one row: the undo log behind Upload History. One entry
+/// per row per batch, written in the same database transaction as the change
+/// itself (see ImportChangeRecorder). A holding the batch touches several times
+/// keeps the FIRST `beforeJson` and the latest `afterJson`.
+model ImportBatchChange {
+  id      String @id @default(cuid()) @map("_id")
+  batchId String
+  /// Plain id, no relation: the entry must not vanish with its client.
+  clientId String
+
+  /// 'holding' | 'transaction'
+  entityType String
+  entityId   String
+  /// 'inserted' | 'updated' | 'closed'. 'closed' is a holding sold down to zero;
+  /// an import never deletes a row.
+  changeType String
+
+  /// The whole row before the import. Null for an inserted row.
+  beforeJson Json?
+  /// The whole row as the import left it. Undo compares the live row with this,
+  /// so a later trade, split or edit is never overwritten.
+  afterJson  Json
+
+  createdAt DateTime @default(now())
+
+  @@unique([batchId, entityType, entityId])
+  @@index([entityId])
+  @@map("import_batch_changes")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

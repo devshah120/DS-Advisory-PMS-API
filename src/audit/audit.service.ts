@@ -14,6 +14,7 @@ export type AuditAction =
   | 'HOLDING_LOT_DELETE'
   | 'HOLDING_DELETE'
   | 'BULK_IMPORT'
+  | 'IMPORT_ROLLBACK'
   | 'CLIENT_DELETE';
 
 export interface AuditEntry {

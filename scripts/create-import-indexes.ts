@@ -4,7 +4,7 @@
  * `prisma db push`.
  *
  * Safe to run again, and safe on a live database: it only adds indexes to the
- * two collections this feature owns.
+ * collections this feature owns.
  *
  *   npx ts-node -T --project scripts/tsconfig.json scripts/create-import-indexes.ts
  */
@@ -24,6 +24,18 @@ const INDEXES = [
     collection: 'import_batches',
     keys: { userId: 1, createdAt: 1 } as const,
     name: 'import_batches_userId_createdAt_idx',
+    unique: false,
+  },
+  {
+    collection: 'import_batch_changes',
+    keys: { batchId: 1, entityType: 1, entityId: 1 } as const,
+    name: 'import_batch_changes_batchId_entityType_entityId_key',
+    unique: true,
+  },
+  {
+    collection: 'import_batch_changes',
+    keys: { entityId: 1 } as const,
+    name: 'import_batch_changes_entityId_idx',
     unique: false,
   },
 ];

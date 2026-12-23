@@ -23,6 +23,7 @@ export interface SecurityFlags {
   isManualOverride: boolean;
 }
 import * as XLSX from 'xlsx';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { MarketService, QuoteUnavailableError } from '../market/market.service';
@@ -339,7 +340,12 @@ export class HoldingsService {
    * every caller gets both; no caller should be writing a Transaction for a
    * trade itself.
    */
-  async create(createHoldingDto: CreateHoldingDto, actor: Actor) {
+  async create(
+    createHoldingDto: CreateHoldingDto,
+    actor: Actor,
+    /** A transaction the caller has open. The position and its ledger row then commit with it. */
+    db: Prisma.TransactionClient = this.prisma,
+  ) {
     const {
       clientId,
       marketValue: _ignored,
@@ -364,7 +370,7 @@ export class HoldingsService {
       throw new BadRequestException('Quantity must be non-zero');
     }
 
-    const existing = await this.prisma.holding.findUnique({
+    const existing = await db.holding.findUnique({
       where: { clientId_ticker: { clientId, ticker } },
     });
 
@@ -399,7 +405,7 @@ export class HoldingsService {
       if (quantity < 0) {
         throw new BadRequestException(`No open position in ${ticker} to sell`);
       }
-      const created = await this.prisma.holding.create({
+      const created = await db.holding.create({
         data: {
           ...classified,
           ...derive(quantity, averageCost, currentPrice),
@@ -415,7 +421,7 @@ export class HoldingsService {
         tradeDate,
         amountInvested,
         reference,
-      });
+      }, db);
     }
 
     const rawQuantity = existing.quantity + quantity;
@@ -457,7 +463,7 @@ export class HoldingsService {
     // Closing the position out entirely resets the basis rather than leaving a stale one.
     if (newQuantity === 0) newAverageCost = 0;
 
-    const updated = await this.prisma.holding.update({
+    const updated = await db.holding.update({
       where: { id: existing.id },
       data: {
         ...classified,
@@ -478,16 +484,17 @@ export class HoldingsService {
       tradeDate,
       amountInvested,
       reference,
-    });
+    }, db);
   }
 
   /**
    * Writes the ledger row for a position change that has already been applied.
    *
-   * Prisma's Mongo connector gives us no transaction to wrap the pair in, so an
-   * unwritable ledger row undoes the position change by hand rather than
-   * leaving the blotter and the book disagreeing. `before` is the pre-change
-   * holding, or null when the position was newly created.
+   * Without a transaction from the caller, an unwritable ledger row undoes the
+   * position change by hand rather than leaving the blotter and the book
+   * disagreeing. Inside one, the failure aborts both writes, and a write by
+   * hand on the aborted transaction would only hide the real error. `before` is
+   * the pre-change holding, or null when the position was newly created.
    */
   private async withLedgerRow<T extends { id: string }>(
     holding: T,
@@ -502,6 +509,7 @@ export class HoldingsService {
       amountInvested?: number;
       reference?: string;
     },
+    db: Prisma.TransactionClient,
   ): Promise<T> {
     const isSell = trade.quantity < 0;
     const absQuantity = Math.abs(trade.quantity);
@@ -518,7 +526,7 @@ export class HoldingsService {
     const price = absQuantity > 0 ? amount / absQuantity : 0;
 
     try {
-      await this.prisma.transaction.create({
+      await db.transaction.create({
         data: {
           clientId: trade.clientId,
           ticker: trade.ticker,
@@ -532,6 +540,7 @@ export class HoldingsService {
         },
       });
     } catch (error) {
+      if (db !== this.prisma) throw error;
       if (before) {
         // Prisma rejects the immutable keys in an update payload, so restore
         // only the mutable snapshot of the position.
@@ -1206,6 +1215,15 @@ export class HoldingsService {
     },
     actor: Actor,
   ) {
+    return this.create(await this.prepareTrade(trade), actor);
+  }
+
+  /**
+   * recordTrade() up to the point of writing. It looks the security up over the
+   * network, so a caller that books inside a database transaction runs this
+   * first and passes the result to create().
+   */
+  async prepareTrade(trade: Parameters<HoldingsService['recordTrade']>[0]): Promise<CreateHoldingDto> {
     const { clientId, market, side, quantity, date } = trade;
     const amountInvested = trade.amount;
 
@@ -1238,7 +1256,7 @@ export class HoldingsService {
       this.logger.warn(`Import lookup failed for ${ticker}: ${(error as Error).message}`);
     }
 
-    const dto: CreateHoldingDto = {
+    return {
       clientId,
       ticker,
       // create() reads a negative quantity as a sell.
@@ -1259,7 +1277,5 @@ export class HoldingsService {
       amountInvested,
       reference: trade.reference,
     };
-
-    return this.create(dto, actor);
   }
 }

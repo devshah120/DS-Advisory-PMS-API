@@ -24,6 +24,8 @@ import {
   oversold,
   sequence,
 } from './import-rules';
+import { ImportChangeRecorder } from './import-change-recorder.service';
+import { OPEN_STATUSES } from './import-rollback';
 import { SecurityMatcherService, SecurityStatus, securityKey } from './security-matcher.service';
 
 /** The first day a trade can count as made after the house's 30-June-2026 opening. */
@@ -89,7 +91,8 @@ export interface CommitOutcome {
  * writes nothing: it says which client each row belongs to, which security it
  * is, and whether the book already has it. `commit` books only the rows the
  * user ticked, each through the path a hand-typed entry takes, so the ledger
- * and the Holding move together.
+ * and the Holding move together, and notes what each one changed so that
+ * ImportHistoryService can undo it.
  */
 @Injectable()
 export class UniversalImportService {
@@ -102,6 +105,7 @@ export class UniversalImportService {
     private securities: SecurityMatcherService,
     private fx: FxSpotService,
     private audit: AuditService,
+    private recorder: ImportChangeRecorder,
   ) {}
 
   /* ── Preview ───────────────────────────────────────────────────────────── */
@@ -381,7 +385,7 @@ export class UniversalImportService {
           error = skip;
         } else {
           this.assertBookable(dto, row, symbol, day, market, heldAtStart[row.clientId] ?? [], baselineOf.get(row.clientId) ?? null);
-          await this.book(row, symbol, day, reference, market, booked.has(`${row.clientId}|${reference}-D`), actor);
+          await this.book(batch.id, row, symbol, day, reference, market, booked.has(`${row.clientId}|${reference}-D`), actor);
           booked.add(`${row.clientId}|${reference}`);
         }
       } catch (e) {
@@ -399,14 +403,14 @@ export class UniversalImportService {
     const saved = await this.prisma.importBatch.update({
       where: { id: batch.id },
       data: {
-        clientIds: [...new Set([...batch.clientIds, ...ids])],
         imported: { increment: count('imported') },
         skipped: { increment: count('skipped') },
         failed: { increment: count('failed') },
         results: { push: results },
-        status: dto.final ? 'DONE' : 'OPEN',
       },
     });
+    // Only an import still open is completed: one undone meanwhile stays undone.
+    if (dto.final) await this.prisma.importBatch.updateMany({ where: { id: batch.id, status: { in: OPEN_STATUSES } }, data: { status: 'completed' } });
     if (dto.final) {
       await this.audit.recordImport(
         actor,
@@ -422,17 +426,17 @@ export class UniversalImportService {
     if (dto.batchId) {
       const batch = await this.prisma.importBatch.findFirst({ where: { id: dto.batchId, userId: actor.id } });
       if (!batch) throw new NotFoundException('Import not found');
-      if (batch.status !== 'OPEN') throw new BadRequestException('This import is already finished');
+      if (!OPEN_STATUSES.includes(batch.status)) throw new BadRequestException('This import is already finished');
       return batch;
     }
     if (dto.rows.length === 0) throw new BadRequestException('Tick at least one row to import');
     return this.prisma.importBatch.create({
-      data: { userId: actor.id, fileName: dto.fileName, mode: dto.mode, presetName: dto.presetName ?? null, heldAtStart: {} },
+      data: { userId: actor.id, fileName: dto.fileName, mode: dto.mode, presetName: dto.presetName ?? null, heldAtStart: {}, status: 'open' },
     });
   }
 
-  /** What each client held before this batch touched it, noted once per client. */
-  private async recordHeld(batch: { id: string; heldAtStart: Prisma.JsonValue }, ids: string[]): Promise<Record<string, string[]>> {
+  /** What each client held before this batch touched it, noted once per client, before anything is booked. */
+  private async recordHeld(batch: { id: string; heldAtStart: Prisma.JsonValue; clientIds: string[] }, ids: string[]): Promise<Record<string, string[]>> {
     const held = { ...((batch.heldAtStart ?? {}) as Record<string, string[]>) };
     const fresh = ids.filter((id) => !held[id]);
     if (fresh.length === 0) return held;
@@ -441,7 +445,7 @@ export class UniversalImportService {
       select: { clientId: true, ticker: true },
     });
     for (const id of fresh) held[id] = open.filter((h) => h.clientId === id).map((h) => bareTicker(h.ticker));
-    await this.prisma.importBatch.update({ where: { id: batch.id }, data: { heldAtStart: held } });
+    await this.prisma.importBatch.update({ where: { id: batch.id }, data: { heldAtStart: held, clientIds: [...new Set([...batch.clientIds, ...ids])] } });
     return held;
   }
 
@@ -474,41 +478,48 @@ export class UniversalImportService {
     if (conflict) throw new Error(conflict);
   }
 
-  private async book(row: CommitRowDto, symbol: string | null, day: string, reference: string, market: Market, dividendBooked: boolean, actor: Actor) {
+  /** One file row, booked and recorded in one database transaction. */
+  private async book(batchId: string, row: CommitRowDto, symbol: string | null, day: string, reference: string, market: Market, dividendBooked: boolean, actor: Actor) {
     const { clientId } = row;
     const date = new Date(`${day}T00:00:00.000Z`);
     const note = row.note?.trim();
+    const sides = { BUY: 'BUY', REINVEST: 'BUY', SELL: 'SELL' } as const;
+    const side = sides[row.action as keyof typeof sides];
+    // Looks the security up over the network, so it runs before the transaction opens.
+    const trade = side
+      ? await this.holdings.prepareTrade({ clientId, market, symbol: symbol!, side, quantity: row.quantity!, amount: row.amount!, date, reference })
+      : null;
+    // A reinvested dividend is income first: booking only the purchase would
+    // read the reinvested money as new capital and understate the return.
+    const income = row.action === 'DIVIDEND' || (row.action === 'REINVEST' && !dividendBooked);
+    const incomeReference = row.action === 'REINVEST' ? `${reference}-D` : reference;
 
-    if (row.action === 'FEE') {
-      await this.transactions.create(
-        { clientId, type: 'FEES' as never, ...(symbol ? { ticker: symbol } : {}), amount: row.amount!, date: date.toISOString(), description: note || 'Fee from an imported statement', reference },
-        actor,
-      );
-      return;
-    }
-    if (row.action === 'BONUS') {
-      await this.transactions.createShareAdjustment({ clientId, ticker: symbol!, quantity: row.quantity!, date, description: note || `Bonus +${row.quantity} ${symbol}`, reference }, actor);
-      return;
-    }
-    if (row.action === 'DIVIDEND' || (row.action === 'REINVEST' && !dividendBooked)) {
-      // A reinvested dividend is income first: booking only the purchase would
-      // read the reinvested money as new capital and understate the return.
-      await this.transactions.createDividend(
-        {
-          clientId,
-          ticker: symbol!,
-          amount: row.amount!,
-          date: date.toISOString(),
-          description: note || (row.action === 'REINVEST' ? 'Dividend reinvested' : 'Dividend'),
-          reference: row.action === 'REINVEST' ? `${reference}-D` : reference,
-        },
-        actor,
-      );
-      if (row.action === 'DIVIDEND') return;
-    }
-    await this.holdings.recordTrade(
-      { clientId, market, symbol: symbol!, side: row.action === 'SELL' ? 'SELL' : 'BUY', quantity: row.quantity!, amount: row.amount!, date, reference },
-      actor,
-    );
+    await this.recorder.record({ batchId, clientId, ticker: trade?.ticker ?? symbol, references: [reference, incomeReference] }, async (db) => {
+      if (row.action === 'FEE') {
+        await this.transactions.create(
+          { clientId, type: 'FEES' as never, ...(symbol ? { ticker: symbol } : {}), amount: row.amount!, date: date.toISOString(), description: note || 'Fee from an imported statement', reference },
+          actor,
+          db,
+        );
+      }
+      if (row.action === 'BONUS') {
+        await this.transactions.createShareAdjustment({ clientId, ticker: symbol!, quantity: row.quantity!, date, description: note || `Bonus +${row.quantity} ${symbol}`, reference }, actor, db);
+      }
+      if (income) {
+        await this.transactions.createDividend(
+          {
+            clientId,
+            ticker: symbol!,
+            amount: row.amount!,
+            date: date.toISOString(),
+            description: note || (row.action === 'REINVEST' ? 'Dividend reinvested' : 'Dividend'),
+            reference: incomeReference,
+          },
+          actor,
+          db,
+        );
+      }
+      if (trade) await this.holdings.create(trade, actor, db);
+    });
   }
 }

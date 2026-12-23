@@ -22,6 +22,9 @@ import {
 
 type PositionKey = { clientId: string; ticker: string | null };
 
+/** The plain client, or a transaction the caller has open and wants a write to commit with. */
+type Db = Prisma.TransactionClient;
+
 /**
  * Prisma stores SCREAMING_CASE enums; the HTTP contract is lowercase — the same
  * convention ClientsService.serialize() already follows.
@@ -76,7 +79,7 @@ export class TransactionsService {
     assertCanAccessClient(actor, client);
   }
 
-  async create(createTransactionDto: CreateTransactionDto, actor: Actor) {
+  async create(createTransactionDto: CreateTransactionDto, actor: Actor, db: Db = this.prisma) {
     await this.assertOwnsClient(createTransactionDto.clientId, actor);
     await assertLedgerWritesAllowed(this.prisma, [
       {
@@ -85,7 +88,7 @@ export class TransactionsService {
         date: new Date(createTransactionDto.date),
       },
     ]);
-    const tx = await this.prisma.transaction.create({
+    const tx = await db.transaction.create({
       data: {
         ...createTransactionDto,
         date: new Date(createTransactionDto.date),
@@ -130,6 +133,7 @@ export class TransactionsService {
       };
     },
     actor: Actor,
+    db: Db = this.prisma,
   ) {
     const { clientId, ticker, quantity, date } = input;
     await this.assertOwnsClient(clientId, actor);
@@ -138,14 +142,14 @@ export class TransactionsService {
     }
     await assertLedgerWritesAllowed(this.prisma, [{ ticker, type: 'BONUS', date }]);
 
-    const existing = await this.prisma.holding.findUnique({
+    const existing = await db.holding.findUnique({
       where: { clientId_ticker: { clientId, ticker } },
       select: { id: true },
     });
     let createdId: string | null = null;
     if (!existing) {
       const p = input.profile ?? {};
-      const created = await this.prisma.holding.create({
+      const created = await db.holding.create({
         data: {
           clientId,
           ticker,
@@ -166,7 +170,7 @@ export class TransactionsService {
 
     try {
       const tx = await this.syncHoldings([{ clientId, ticker }], () =>
-        this.prisma.transaction.create({
+        db.transaction.create({
           data: {
             clientId,
             ticker,
@@ -179,10 +183,12 @@ export class TransactionsService {
             reference: input.reference,
           },
         }),
+        db,
       );
       return serialize(tx);
     } catch (error) {
-      if (createdId) {
+      // A caller's transaction takes the empty row back with it.
+      if (createdId && db === this.prisma) {
         try {
           await this.prisma.holding.delete({ where: { id: createdId } });
         } catch {
@@ -203,9 +209,9 @@ export class TransactionsService {
    * client withdrawal (it is the portfolio earning, not the client taking money
    * out).
    */
-  async createDividend(dto: CreateDividendDto, actor: Actor) {
+  async createDividend(dto: CreateDividendDto, actor: Actor, db: Db = this.prisma) {
     await this.assertOwnsClient(dto.clientId, actor);
-    const tx = await this.prisma.transaction.create({
+    const tx = await db.transaction.create({
       data: {
         clientId: dto.clientId,
         ticker: dto.ticker,
@@ -494,23 +500,23 @@ export class TransactionsService {
    * overwrite those positions' quantity with the ledger's. A difference
    * leaves that gap as it was and still undoes exactly the trade removed.
    */
-  private async syncHoldings<T>(positions: PositionKey[], write: () => Promise<T>): Promise<T> {
+  private async syncHoldings<T>(positions: PositionKey[], write: () => Promise<T>, db: Db = this.prisma): Promise<T> {
     const keys = new Map<string, { clientId: string; ticker: string }>();
     for (const p of positions) {
       if (p.ticker) keys.set(`${p.clientId}|${p.ticker}`, { clientId: p.clientId, ticker: p.ticker });
     }
 
     const targets = [...keys.values()];
-    const before = await Promise.all(targets.map((k) => this.replayPosition(k)));
+    const before = await Promise.all(targets.map((k) => this.replayPosition(k, db)));
     const result = await write();
     for (let i = 0; i < targets.length; i++) {
-      await this.applyLedgerChange(targets[i], before[i], await this.replayPosition(targets[i]));
+      await this.applyLedgerChange(targets[i], before[i], await this.replayPosition(targets[i], db), db);
     }
     return result;
   }
 
-  private async replayPosition({ clientId, ticker }: { clientId: string; ticker: string }) {
-    const lots = await this.prisma.transaction.findMany({
+  private async replayPosition({ clientId, ticker }: { clientId: string; ticker: string }, db: Db) {
+    const lots = await db.transaction.findMany({
       where: { clientId, ticker, type: { in: POSITION_MOVING_TYPES } },
       orderBy: { date: 'asc' },
     });
@@ -521,6 +527,7 @@ export class TransactionsService {
     { clientId, ticker }: { clientId: string; ticker: string },
     before: ReplayedPosition,
     after: ReplayedPosition,
+    db: Db,
   ) {
     const dq = after.quantity - before.quantity;
     const dc = after.costBasis - before.costBasis;
@@ -531,7 +538,7 @@ export class TransactionsService {
     }
 
     // A position deleted on the Holdings page has nothing left to correct.
-    const holding = await this.prisma.holding.findFirst({ where: { clientId, ticker } });
+    const holding = await db.holding.findFirst({ where: { clientId, ticker } });
     if (!holding) return;
 
     let quantity = holding.quantity + dq;
@@ -544,7 +551,7 @@ export class TransactionsService {
     }
     const averageCost = quantity > 0 ? costBasis / quantity : 0;
 
-    await this.prisma.holding.update({
+    await db.holding.update({
       where: { id: holding.id },
       data: {
         quantity,

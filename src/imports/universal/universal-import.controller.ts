@@ -1,9 +1,10 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { Role } from '@prisma/client';
 import { JwtAuthGuard } from '../../auth/jwt-auth.guard';
 import { Roles, RolesGuard } from '../../common/auth/roles.guard';
 import { Actor } from '../../common/ownership-scope';
-import { CommitImportDto, PreviewImportDto, RenamePresetDto, SavePresetDto } from './dto/universal-import.dto';
+import { CommitImportDto, ImportHistoryQueryDto, PreviewImportDto, RenamePresetDto, SavePresetDto } from './dto/universal-import.dto';
+import { ImportHistoryService } from './import-history.service';
 import { ImportPresetsService } from './import-presets.service';
 import { UniversalImportService } from './universal-import.service';
 
@@ -19,6 +20,7 @@ export class UniversalImportController {
   constructor(
     private imports: UniversalImportService,
     private presets: ImportPresetsService,
+    private history: ImportHistoryService,
   ) {}
 
   /** Matches the mapped rows to clients, securities and the book. Writes nothing. */
@@ -31,6 +33,29 @@ export class UniversalImportController {
   @Post('commit')
   commit(@Body() dto: CommitImportDto, @Req() req: AuthedRequest) {
     return this.imports.commit(dto, req.user);
+  }
+
+  /** Upload History: past imports, newest first. */
+  @Get('history')
+  listHistory(@Query() query: ImportHistoryQueryDto, @Req() req: AuthedRequest) {
+    return this.history.list({ ...query, clientIds: query.clientIds?.split(',').filter(Boolean) }, req.user);
+  }
+
+  /** The rows one import inserted, updated or closed. */
+  @Get('history/:id')
+  importChanges(@Param('id') id: string, @Req() req: AuthedRequest) {
+    return this.history.changes(id, req.user);
+  }
+
+  /** What undoing it would do, and anything standing in the way. Writes nothing. */
+  @Get('history/:id/undo')
+  checkUndo(@Param('id') id: string, @Req() req: AuthedRequest) {
+    return this.history.check(id, req.user);
+  }
+
+  @Post('history/:id/undo')
+  undo(@Param('id') id: string, @Req() req: AuthedRequest) {
+    return this.history.rollback(id, req.user);
   }
 
   @Get('presets')

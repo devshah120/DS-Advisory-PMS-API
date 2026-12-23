@@ -196,6 +196,21 @@ export class CommitImportDto {
   rows: CommitRowDto[];
 }
 
+export class ImportHistoryQueryDto {
+  @IsIn(MARKETS)
+  market: 'US' | 'INDIA';
+
+  /** Comma-separated. */
+  @IsOptional() @IsString()
+  clientIds?: string;
+
+  @IsOptional() @IsIn(['open', 'completed', 'rolled_back'])
+  status?: string;
+
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1)
+  page?: number;
+}
+
 export class SavePresetDto {
   @IsString() @IsNotEmpty({ message: 'Give the preset a name' }) @MaxLength(80)
   name: string;
