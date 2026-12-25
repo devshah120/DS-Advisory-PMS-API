@@ -37,11 +37,29 @@ export interface NewsFeedItem {
   clientCount: number;
 }
 
+/** A headline about the economy rather than a company, for an advisor to draw on. */
+export interface MacroHeadline {
+  title: string;
+  publisher: string;
+  publishedAt: string;
+}
+
 export interface NewsRefreshResult {
   created: number;
   pruned: number;
   tickers: number;
 }
+
+/**
+ * What makes a story about the economy. Whole words, and terms with one
+ * meaning only: "rate" or "Fed" alone also match "corporate rate card" and
+ * "fed up", and the store is company news, so a loose list returns little else.
+ */
+const MACRO_TERMS =
+  /\b(?:federal reserve|the fed|fomc|powell|rate (?:cuts?|hikes?)|(?:cuts?|hikes?|holds?|raises?) (?:interest )?rates|interest rates|repo rate|rbi|monetary policy|inflation|cpi|treasury yields?|bond yields?|tariffs?|trade war|sanctions|opec\+?|crude|oil prices?|gdp|recession|jobs report|geopolitic\w*|fii|rupee)\b/i;
+
+/** Headlines offered to the advisor. */
+const MACRO_HEADLINES = 6;
 
 /** A tracked name and who is exposed to it. */
 interface TrackedName {
@@ -124,6 +142,29 @@ export class NewsService {
         clientCount: entry?.clientCount ?? 0,
       };
     });
+  }
+
+  /**
+   * Stored headlines about the economy published inside a period, newest first.
+   *
+   * There is no macro feed: these are picked out of the company news, so they
+   * are few, may be none, and nothing older than the store's retention exists.
+   * They are leads for an advisor to follow up, never text to print.
+   */
+  async macroHeadlines(market: Market, from: Date, to: Date, actor: Actor): Promise<MacroHeadline[]> {
+    const tracked = await this.trackedNames(market, actor);
+    const rows = await this.repository.titlesBetween(market, [...tracked.keys()], from, to);
+
+    const seen = new Set<string>();
+    const picked: MacroHeadline[] = [];
+    for (const row of rows) {
+      const key = row.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (!MACRO_TERMS.test(row.title) || seen.has(key)) continue;
+      seen.add(key);
+      picked.push({ title: row.title, publisher: row.publisher, publishedAt: row.publishedAt.toISOString() });
+      if (picked.length === MACRO_HEADLINES) break;
+    }
+    return picked;
   }
 
   /**

@@ -39,8 +39,14 @@ function allowedNumbers(input: CommentaryInput): number[] {
     pushPct(c.weight);
   }
   for (const s of input.sectorAllocation) pushPct(s.weight);
+  for (const h of input.topHoldings) pushPct(h.weight);
   for (const s of input.sectorChanges) pushPct(s.changePct);
-  for (const m of input.macroData) nums.push(Math.abs(m.value));
+  nums.push(
+    input.activity.tradeCount,
+    input.activity.newPositions.length,
+    input.activity.exitedPositions.length,
+    input.dividendPayers.length,
+  );
 
   return nums;
 }
@@ -69,9 +75,7 @@ export function validateCommentary(output: AICommentaryOutput, input: Commentary
   const allowed = allowedNumbers(input);
   const issues: string[] = [];
 
-  const prose = [output.portfolio_commentary, output.market_macro_commentary, output.positioning_commentary].join(
-    '\n',
-  );
+  const prose = [output.portfolio_commentary, output.positioning_commentary].join('\n');
 
   for (const claimed of numbersIn(prose, input.benchmarkName)) {
     // Small integers (position/sector counts, years) and zero are common

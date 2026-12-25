@@ -1,19 +1,69 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { ReviewPackAnalysisService } from './review-pack-analysis.service';
 import { CommentaryProviderFactory } from './ai/commentary-provider.factory';
 import { PROMPT_VERSION } from './ai/gemini-commentary.provider';
 import { validateCommentary } from './fact-validator';
-import { packPeriodCode, parsePackDate, resolvePackPeriod } from './pack-period';
+import { packPeriodCode, parsePackDate, resolvePackPeriod, storedPackPeriod } from './pack-period';
+import { ResolvedPeriod } from '../portfolio-reconstruction/periods';
 import { loadSubjectInception } from '../portfolio-reconstruction/account-funding';
 import { homeBookMembers } from '../common/family-book';
 import { Market, parseMarket } from '../common/market-scope';
 import { Actor, assertCanAccessClient, assertOwns } from '../common/ownership-scope';
 import { AICommentaryOutput, ReviewSubjectKind } from './review-pack.types';
-import { ReviewSubjectType as PrismaSubjectType, CommentaryStatus, ReviewPack } from '@prisma/client';
+import { MacroCommentaryService, MacroPreview, MacroScope } from './macro/macro-commentary.service';
+import { macroText, PackMacro, parseMacroEdit } from './macro/macro.types';
+import { Prisma, ReviewSubjectType as PrismaSubjectType, CommentaryStatus, ReviewPack } from '@prisma/client';
 
 const toPrismaSubjectType = (kind: ReviewSubjectKind): PrismaSubjectType =>
   kind === 'family' ? PrismaSubjectType.FAMILY : PrismaSubjectType.CLIENT;
+
+/** Who and when, as the generate and macro routes receive it. */
+export interface PackSelection {
+  subjectType: ReviewSubjectKind;
+  subjectId: string;
+  periodCode: string;
+  /** The range, as YYYY-MM-DD, when periodCode is CUSTOM. */
+  from?: string;
+  to?: string;
+}
+
+/** A pack as the API returns it. */
+export type PresentedPack = ReviewPack & {
+  /** Written by an earlier version, whose figures and wording have since been corrected. */
+  outdated: boolean;
+};
+
+/** Older packs use the firm's former word for a dragger. */
+const present = (pack: ReviewPack): PresentedPack => ({
+  ...pack,
+  keyPoints: (pack.keyPoints ?? []).map((p) => p.replace(/detractor/g, 'dragger')),
+  outdated: pack.promptVersion !== PROMPT_VERSION,
+});
+
+const dates = (range: { from?: string; to?: string }) => ({
+  from: range.from ? parsePackDate(range.from) : undefined,
+  to: range.to ? parsePackDate(range.to) : undefined,
+});
+
+/**
+ * The period on the calendar, before the subject's own start date narrows it,
+ * so every client in the book shares one market note for it. Null for a period
+ * that closed before the house's own records begin: only a client with older
+ * history can have one, and it is then that client's window.
+ */
+function calendarPeriod(
+  selection: { periodCode: string; from?: string; to?: string },
+  market: Market,
+): ResolvedPeriod | null {
+  try {
+    return resolvePackPeriod(selection.periodCode, { market, ...dates(selection) });
+  } catch {
+    return null;
+  }
+}
+
+const json = (macro: PackMacro) => macro as unknown as Prisma.InputJsonValue;
 
 /**
  * Orchestrates the Review Pack workflow — spec §66. Every step delegates to a
@@ -26,7 +76,9 @@ const toPrismaSubjectType = (kind: ReviewSubjectKind): PrismaSubjectType =>
  *   4. Ask the configured AI provider; validate its numeric claims; fall back
  *      to the deterministic template on any failure (missing key, API error,
  *      malformed JSON, or a failed fact-check) so generation never fails.
- *   5. Upsert the ReviewPack row (the [subjectType, subjectId, periodCode]
+ *   5. Take the Market & Macro section from the advisor's edit, else from the
+ *      note or draft for the period (macro/macro-commentary.service.ts).
+ *   6. Upsert the ReviewPack row (the [subjectType, subjectId, periodCode]
  *      cache key means a second "Generate" click reuses the row unless the
  *      caller passes regenerate: true) and append a ReviewPackVersion. The
  *      code of a running or custom window carries its dates (pack-period.ts).
@@ -39,6 +91,7 @@ export class ReviewPackService {
     private prisma: PrismaService,
     private analysis: ReviewPackAnalysisService,
     private providers: CommentaryProviderFactory,
+    private macros: MacroCommentaryService,
   ) {}
 
   async generate(
@@ -48,13 +101,14 @@ export class ReviewPackService {
     actor: Actor,
     regenerate = false,
     range: { from?: string; to?: string } = {},
-  ): Promise<ReviewPack> {
+    /** The market section as the advisor left it. Without one, the period's note or draft is used. */
+    macroEdit?: unknown,
+  ): Promise<PresentedPack> {
     const market = await this.marketFor(subjectType, subjectId, actor);
     const resolved = resolvePackPeriod(periodCode, {
       market,
       clientInception: await this.inceptionFor(subjectType, subjectId),
-      from: range.from ? parsePackDate(range.from) : undefined,
-      to: range.to ? parsePackDate(range.to) : undefined,
+      ...dates(range),
     });
     const storedCode = packPeriodCode(resolved);
 
@@ -70,15 +124,20 @@ export class ReviewPackService {
 
     // Cache hit: same subject + period, no explicit regenerate — spec §76-77.
     if (existing && !regenerate && existing.status !== 'FAILED') {
-      return existing;
+      return present(existing);
     }
 
-    const portfolioAnalysis = await this.analysis.analyse(subjectType, subjectId, resolved, actor);
+    const edit = macroEdit === undefined ? null : parseMacroEdit(macroEdit);
+    const ownerId = await this.ownerIdFor(subjectType, subjectId);
+    const scope: MacroScope = { market, ownerId, period: calendarPeriod({ periodCode, ...range }, market) ?? resolved };
+
+    const [portfolioAnalysis, macro] = await Promise.all([
+      this.analysis.analyse(subjectType, subjectId, resolved, actor),
+      edit ? this.macros.edited(scope, edit) : this.macros.forPack(scope),
+    ]);
     const commentaryInput = this.analysis.buildCommentaryInput(portfolioAnalysis);
 
     const { output, providerUsed, modelUsed } = await this.generateWithFallback(commentaryInput);
-
-    const ownerId = await this.ownerIdFor(subjectType, subjectId);
 
     const data = {
       subjectType: toPrismaSubjectType(subjectType),
@@ -94,7 +153,8 @@ export class ReviewPackService {
       difference: portfolioAnalysis.differencePct ?? undefined,
       headline: output.headline,
       portfolioCommentary: output.portfolio_commentary,
-      macroCommentary: output.market_macro_commentary,
+      macroCommentary: macroText(macro),
+      macro: json(macro),
       positioningCommentary: output.positioning_commentary,
       keyPoints: output.key_points,
       dataQuality: portfolioAnalysis.dataQuality,
@@ -112,30 +172,46 @@ export class ReviewPackService {
       ? await this.prisma.reviewPack.update({ where: { id: existing.id }, data })
       : await this.prisma.reviewPack.create({ data });
 
-    await this.appendVersion(pack.id, output, providerUsed, modelUsed);
+    await this.appendVersion(pack.id, output, macroText(macro), providerUsed, modelUsed);
 
-    return pack;
+    return present(pack);
   }
 
-  async get(id: string, actor: Actor): Promise<ReviewPack> {
-    const pack = await this.prisma.reviewPack.findUnique({ where: { id } });
-    this.assertAccess(actor, pack);
-    if (!pack) throw new NotFoundException('Review pack not found');
-    return pack;
+  async get(id: string, actor: Actor): Promise<PresentedPack> {
+    return present(await this.load(id, actor));
+  }
+
+  /** The market section the dialog opens on for this subject and period. */
+  async macroPreview(selection: PackSelection, actor: Actor): Promise<MacroPreview> {
+    return this.macros.preview(await this.macroScope(selection, actor), actor);
+  }
+
+  /** Files an advisor's market section for every pack of the period in the same book. */
+  async saveMacro(selection: PackSelection, macroEdit: unknown, actor: Actor): Promise<MacroPreview> {
+    const scope = await this.macroScope(selection, actor);
+    await this.macros.save(scope, parseMacroEdit(macroEdit), actor);
+    return this.macros.preview(scope, actor);
   }
 
   async editCommentary(
     id: string,
     actor: Actor,
-    edits: { portfolioCommentary?: string; macroCommentary?: string; positioningCommentary?: string },
-  ): Promise<ReviewPack> {
-    const pack = await this.get(id, actor);
+    edits: {
+      portfolioCommentary?: string;
+      macroCommentary?: string;
+      positioningCommentary?: string;
+      macro?: unknown;
+    },
+  ): Promise<PresentedPack> {
+    const pack = await this.load(id, actor);
+    const macro = await this.editedMacro(pack, edits);
 
     const updated = await this.prisma.reviewPack.update({
       where: { id },
       data: {
         portfolioCommentary: edits.portfolioCommentary ?? pack.portfolioCommentary,
-        macroCommentary: edits.macroCommentary ?? pack.macroCommentary,
+        macroCommentary: macro ? macroText(macro) : (edits.macroCommentary ?? pack.macroCommentary),
+        ...(macro ? { macro: json(macro) } : {}),
         positioningCommentary: edits.positioningCommentary ?? pack.positioningCommentary,
         status: CommentaryStatus.EDITED,
       },
@@ -145,39 +221,91 @@ export class ReviewPackService {
       id,
       {
         portfolio_commentary: updated.portfolioCommentary ?? '',
-        market_macro_commentary: updated.macroCommentary ?? '',
         positioning_commentary: updated.positioningCommentary ?? '',
         headline: updated.headline ?? '',
         key_points: updated.keyPoints,
       },
+      updated.macroCommentary ?? '',
       'user',
       null,
       actor.id,
     );
 
-    return updated;
+    return present(updated);
   }
 
-  async approve(id: string, actor: Actor): Promise<ReviewPack> {
-    await this.get(id, actor); // ownership check
-    return this.prisma.reviewPack.update({
+  async approve(id: string, actor: Actor): Promise<PresentedPack> {
+    await this.load(id, actor); // ownership check
+    const approved = await this.prisma.reviewPack.update({
       where: { id },
       data: { status: CommentaryStatus.APPROVED, approvedAt: new Date(), approvedBy: actor.id },
     });
+    return present(approved);
   }
 
-  async regenerate(id: string, actor: Actor): Promise<ReviewPack> {
-    const pack = await this.get(id, actor);
+  /** Writes the pack again. A market section somebody edited is kept unless a new one is sent. */
+  async regenerate(id: string, actor: Actor, macroEdit?: unknown): Promise<PresentedPack> {
+    const pack = await this.load(id, actor);
+    const macro = pack.macro as unknown as PackMacro | null;
     return this.generate(
       pack.subjectType === PrismaSubjectType.FAMILY ? 'family' : 'client',
       pack.subjectId,
       pack.periodCode,
       actor,
       true,
+      {},
+      macroEdit ?? (macro?.source === 'curated' ? macro : undefined),
     );
   }
 
   // ── internals ─────────────────────────────────────────────────────────
+
+  private async load(id: string, actor: Actor): Promise<ReviewPack> {
+    const pack = await this.prisma.reviewPack.findUnique({ where: { id } });
+    this.assertAccess(actor, pack);
+    if (!pack) throw new NotFoundException('Review pack not found');
+    return pack;
+  }
+
+  private async macroScope(selection: PackSelection, actor: Actor): Promise<MacroScope> {
+    const { subjectType, subjectId } = selection;
+    if ((subjectType !== 'client' && subjectType !== 'family') || !subjectId || !selection.periodCode) {
+      throw new BadRequestException('Choose a client or a family, and a period.');
+    }
+    const market = await this.marketFor(subjectType, subjectId, actor);
+    const period =
+      calendarPeriod(selection, market) ??
+      resolvePackPeriod(selection.periodCode, {
+        market,
+        clientInception: await this.inceptionFor(subjectType, subjectId),
+        ...dates(selection),
+      });
+    return { market, ownerId: await this.ownerIdFor(subjectType, subjectId), period };
+  }
+
+  /** The market section after an edit, or null when the edit does not touch it. */
+  private async editedMacro(
+    pack: ReviewPack,
+    edits: { macroCommentary?: string; macro?: unknown },
+  ): Promise<PackMacro | null> {
+    const current = pack.macro as unknown as PackMacro | null;
+    if (edits.macro !== undefined) {
+      const edit = parseMacroEdit(edits.macro);
+      const period = calendarPeriod(pack, pack.market) ?? storedPackPeriod(pack);
+      return this.macros.edited({ market: pack.market, ownerId: pack.ownerId, period }, edit);
+    }
+    // Plain text typed over structured points: the text is what was approved, so it is what prints.
+    if (current && edits.macroCommentary !== undefined && edits.macroCommentary !== macroText(current)) {
+      const body = edits.macroCommentary.trim();
+      return {
+        ...current,
+        format: 'paragraph',
+        highlights: body ? [{ title: '', body, sentiment: 'neutral' }] : [],
+        source: 'curated',
+      };
+    }
+    return null;
+  }
 
   private async generateWithFallback(
     input: ReturnType<ReviewPackAnalysisService['buildCommentaryInput']>,
@@ -205,6 +333,7 @@ export class ReviewPackService {
   private async appendVersion(
     reviewPackId: string,
     output: AICommentaryOutput,
+    macroCommentary: string,
     provider: string,
     model: string | null,
     generatedBy?: string,
@@ -219,7 +348,7 @@ export class ReviewPackService {
         reviewPackId,
         versionNumber: (last?.versionNumber ?? 0) + 1,
         portfolioCommentary: output.portfolio_commentary,
-        macroCommentary: output.market_macro_commentary,
+        macroCommentary,
         positioningCommentary: output.positioning_commentary,
         headline: output.headline,
         keyPoints: output.key_points,

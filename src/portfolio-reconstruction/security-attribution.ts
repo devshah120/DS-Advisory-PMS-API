@@ -27,7 +27,7 @@ import { positionWindowReturn } from '../watchlist/client-portfolio-watchlist.se
  *
  * Every security that touched the window is included, not just the ones held
  * at its close: a name sold at a loss in the middle of the quarter is a
- * detractor of that quarter, and leaving it out is how a contribution table
+ * dragger of that quarter, and leaving it out is how a contribution table
  * stops adding up.
  *
  * ── Contribution ──────────────────────────────────────────────────────────
@@ -168,7 +168,7 @@ export function attributeSecurities(input: {
   to: Date;
   accounts: ReadonlyArray<AttributionAccount>;
   now?: Date;
-  /** How many contributors and detractors to list. */
+  /** How many contributors and draggers to list. */
   limit?: number;
 }): SecurityAttribution {
   const { from, to, accounts } = input;

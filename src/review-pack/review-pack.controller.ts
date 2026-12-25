@@ -1,28 +1,25 @@
-import { Body, Controller, Get, Param, Patch, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common';
 import { Response } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { Actor } from '../common/ownership-scope';
 import { RequirePermission } from '../common/auth/permissions';
-import { ReviewPackService } from './review-pack.service';
+import { PackSelection, ReviewPackService } from './review-pack.service';
 import { ReviewPackPdfService } from './review-pack-pdf.service';
-import { ReviewSubjectKind } from './review-pack.types';
+import { MacroEdit } from './macro/macro.types';
 
 type AuthedRequest = { user: Actor };
 
-interface GenerateBody {
-  subjectType: ReviewSubjectKind;
-  subjectId: string;
-  periodCode: string;
-  /** The range, as YYYY-MM-DD, when periodCode is CUSTOM. */
-  from?: string;
-  to?: string;
+/** Macro sections are checked by parseMacroEdit; the type only says what is expected. */
+interface GenerateBody extends PackSelection {
   regenerate?: boolean;
+  macro?: MacroEdit;
 }
 
 interface EditBody {
   portfolioCommentary?: string;
   macroCommentary?: string;
   positioningCommentary?: string;
+  macro?: MacroEdit;
 }
 
 /**
@@ -48,7 +45,25 @@ export class ReviewPackController {
       req.user,
       body.regenerate ?? false,
       { from: body.from, to: body.to },
+      body.macro,
     );
+  }
+
+  /**
+   * The Market & Macro section for a period: a saved note, else a draft. For
+   * the people who write packs, since it carries unpublished text and headlines.
+   */
+  @Get('macro')
+  @RequirePermission('book.write')
+  async getMacro(@Query() query: PackSelection, @Req() req: AuthedRequest) {
+    return this.reviewPack.macroPreview(query, req.user);
+  }
+
+  /** Saves the section for every pack of the period in the same manager's book. */
+  @Put('macro')
+  @RequirePermission('book.write')
+  async saveMacro(@Body() body: PackSelection & MacroEdit, @Req() req: AuthedRequest) {
+    return this.reviewPack.saveMacro(body, body, req.user);
   }
 
   @Get(':id')
@@ -69,8 +84,8 @@ export class ReviewPackController {
   }
 
   @Post(':id/regenerate')
-  async regenerate(@Param('id') id: string, @Req() req: AuthedRequest) {
-    return this.reviewPack.regenerate(id, req.user);
+  async regenerate(@Param('id') id: string, @Body() body: { macro?: MacroEdit }, @Req() req: AuthedRequest) {
+    return this.reviewPack.regenerate(id, req.user, body?.macro);
   }
 
   @Get(':id/pdf')

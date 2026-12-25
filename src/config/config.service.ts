@@ -32,6 +32,9 @@ export class ConfigService {
     geminiModel: process.env.GEMINI_MODEL || 'gemini-2.0-flash',
     commentaryProvider: process.env.COMMENTARY_PROVIDER || 'fallback',
     commentaryEnabled: process.env.COMMENTARY_ENABLED !== 'false',
+    // Free key from fred.stlouisfed.org. Adds the federal funds rate to the
+    // review pack's market commentary; without it that figure is left out.
+    fredApiKey: process.env.FRED_API_KEY?.trim() || undefined,
 
     // Corporate Actions Hub. Every one is optional: a connector with no key is
     // skipped, and nothing here can stop the server from starting.

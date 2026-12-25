@@ -1,47 +1,10 @@
 import { validateCommentary } from './fact-validator';
-import { AICommentaryOutput, CommentaryInput } from './review-pack.types';
-
-function baseInput(overrides: Partial<CommentaryInput> = {}): CommentaryInput {
-  return {
-    subjectType: 'client',
-    subjectName: 'Test Client',
-    marketRegion: 'INDIA',
-    currency: 'INR',
-    periodStart: '2026-07-01',
-    periodEnd: '2026-09-30',
-    portfolioValueStart: 1000000,
-    portfolioValueEnd: 1084000,
-    portfolioReturn: 0.084,
-    benchmarkName: 'Nifty 50',
-    benchmarkReturn: 0.062,
-    performanceDifference: 0.022,
-    numberOfHoldings: 12,
-    numberOfSectors: 6,
-    cashWeight: 0.157,
-    topHoldings: [],
-    topContributors: [],
-    topDetractors: [],
-    sectorAllocation: [],
-    sectorChanges: [],
-    newPositions: [],
-    exitedPositions: [],
-    majorAdditions: [],
-    majorReductions: [],
-    dividendsMaterial: false,
-    corporateActions: [],
-    concentration: { numberOfHoldings: 12, numberOfSectors: 6, top1WeightPct: 0.12, top5WeightPct: 0.45, top10WeightPct: 0.7 },
-    macroData: [],
-    macroEvents: [],
-    dataQuality: 'HIGH',
-    warnings: [],
-    ...overrides,
-  };
-}
+import { commentaryInput as baseInput } from './fixtures';
+import { AICommentaryOutput } from './review-pack.types';
 
 function output(overrides: Partial<AICommentaryOutput> = {}): AICommentaryOutput {
   return {
     portfolio_commentary: 'The portfolio returned 8.4% during the quarter, outperforming the Nifty 50 by 2.2 percentage points.',
-    market_macro_commentary: 'Market commentary was unavailable for this reporting period.',
     positioning_commentary: 'Deployable cash stood at approximately 15.7% of portfolio value.',
     headline: 'Test Client — Q2 FY27 Review',
     key_points: [],

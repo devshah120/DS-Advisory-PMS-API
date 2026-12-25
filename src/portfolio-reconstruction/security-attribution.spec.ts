@@ -120,7 +120,7 @@ describe('attributeSecurities', () => {
     const sum = r.rows.reduce((s, x) => s + (x.contribution ?? 0), 0);
     expect(sum + r.unattributedGain / r.capitalBase!).toBeCloseTo(r.totalContribution!, 10);
 
-    // Detractors are the losses, largest first; no name is listed twice.
+    // Draggers are the losses, largest first; no name is listed twice.
     expect(r.bottom.map((x) => x.symbol)).toEqual(['BBB', 'CCC']);
     expect(r.top.map((x) => x.symbol)).toEqual(['AAA']);
   });

@@ -1,50 +1,79 @@
-import { Injectable, NotFoundException, Optional } from '@nestjs/common';
-import { fundDisplayName, isMutualFundSymbol } from '../common/asset-class';
-import { AmfiService } from '../market/amfi/amfi.service';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
-import { PortfolioHistoryService } from '../portfolio-reconstruction/portfolio-history.service';
+import { PerformanceBaselineService } from '../portfolio-reconstruction/performance-baseline.service';
 import { FamilyPerformanceService } from '../portfolio-reconstruction/family-performance.service';
-import { BenchmarkHistoryService } from '../portfolio-reconstruction/benchmark-history.service';
+import { PerformanceInsightsService } from '../portfolio-reconstruction/performance-insights.service';
+import { SecurityNamesService } from '../portfolio-reconstruction/security-names.service';
+import { SecurityAttribution, SecurityAttributionRow } from '../portfolio-reconstruction/security-attribution';
 import { ResolvedPeriod } from '../portfolio-reconstruction/periods';
+import {
+  isBulkImportClient,
+  isImportArtifact,
+  rowsBetweenValuations,
+  valuationCutoff,
+} from '../analytics/calculators/flows';
 import { Actor, assertCanAccessClient, assertOwns } from '../common/ownership-scope';
 import { Market, currencyForMarket } from '../common/market-scope';
-import { ReconstructedPosition } from '../portfolio-reconstruction/types';
+import { homeBookMembers } from '../common/family-book';
+import { securityDisplayName } from '../common/security-display-name';
 import {
   CommentaryInput,
   ContributorRow,
-  MATERIALITY_THRESHOLDS,
+  PortfolioActivity,
   PortfolioAnalysis,
-  PositionChange,
   ReviewSubjectKind,
+  SECTOR_CHANGE_MIN,
   SectorRow,
+  TradedPosition,
 } from './review-pack.types';
 
-import { homeBookMembers } from '../common/family-book';
 interface SubjectMeta {
   id: string;
   name: string;
   market: Market;
   currency: string;
-  ownerId: string | null;
 }
+
+/** The fields both period engines report under the same names. */
+interface MeasuredWindow {
+  /** Securities only: idle cash has no vote on a return. */
+  openingValue: number;
+  closingValue: number;
+  netFlows: number;
+  returnPct: number | null;
+  returnReason?: string;
+  benchmark: { name: string; interim: number | null } | null;
+}
+
+const UNCLASSIFIED = 'Unclassified';
+
+/** Rows in each half of the contributors and draggers table. */
+const RANKED_ROWS = 3;
+
+/** Cash payments. They are reported as dividend income, not as corporate actions. */
+const CASH_PAYMENTS = new Set(['DIVIDEND', 'SPECIAL_DIVIDEND', 'CASH_DISTRIBUTION', 'RETURN_OF_CAPITAL']);
 
 /**
  * Assembles the verified PortfolioAnalysis for one subject/period.
  *
- * Every number here is either read directly from PerformanceEngine
- * (PortfolioHistoryService / FamilyPerformanceService / BenchmarkHistoryService)
- * or computed by simple arithmetic over the SAME position snapshots those
- * services already produce (ReconstructedPosition). Nothing here recomputes
- * XIRR, TWRR, alpha or portfolio value — see spec §9/§107.
+ * Nothing here values a book or solves a return. The return, the flows and the
+ * gain come from the engine behind the subject's Performance page, and every
+ * per-security figure from the attribution on that page, so a review pack and
+ * a performance statement for the same window cannot disagree.
+ *
+ * They used to. This service kept its own arithmetic, which read trades booked
+ * after the window closed and the 1-July import rows as purchases inside it: a
+ * Q3 pack put one holding's contribution at -12.72% where the Performance page
+ * had -2.36%, and printed the money a client added as investment gain.
  */
 @Injectable()
 export class ReviewPackAnalysisService {
   constructor(
     private prisma: PrismaService,
-    private history: PortfolioHistoryService,
+    private performance: PerformanceBaselineService,
     private familyPerformance: FamilyPerformanceService,
-    private benchmarkHistory: BenchmarkHistoryService,
-    @Optional() private amfi?: AmfiService,
+    private insights: PerformanceInsightsService,
+    private names: SecurityNamesService,
   ) {}
 
   async analyse(
@@ -53,352 +82,123 @@ export class ReviewPackAnalysisService {
     resolved: ResolvedPeriod,
     actor: Actor,
   ): Promise<PortfolioAnalysis> {
-    const analysis = await (subjectType === 'family'
+    return subjectType === 'family'
       ? this.analyseFamily(subjectId, resolved, actor)
-      : this.analyseClient(subjectId, resolved, actor));
-    return this.nameFunds(analysis);
+      : this.analyseClient(subjectId, resolved, actor);
   }
 
-  /**
-   * A mutual fund is held under its ISIN. The pack and its commentary are read
-   * by the client, so every row carrying one is relabelled with the scheme name
-   * once the arithmetic, which keys on the symbol, is finished.
-   */
-  private async nameFunds(analysis: PortfolioAnalysis): Promise<PortfolioAnalysis> {
-    if (!this.amfi) return analysis;
-    const label = async (value: unknown): Promise<unknown> => {
-      if (Array.isArray(value)) return Promise.all(value.map(label));
-      if (!value || typeof value !== 'object') return value;
-      const row = value as { symbol?: unknown };
-      if (typeof row.symbol !== 'string' || !isMutualFundSymbol(row.symbol)) return value;
-      const [named] = await this.amfi!.withFundNames([row as { symbol: string }], (r) => r.symbol);
-      if (!named.name) return value;
-      const { name, ...rest } = named;
-      return { ...rest, symbol: fundDisplayName(name), company: fundDisplayName(name) };
-    };
-    const entries = await Promise.all(
-      Object.entries(analysis).map(async ([k, v]): Promise<[string, unknown]> => [k, await label(v)]),
-    );
-    return Object.fromEntries(entries) as unknown as PortfolioAnalysis;
-  }
-
-  // ── CLIENT ──────────────────────────────────────────────────────────────
-
-  private async analyseClient(
-    clientId: string,
-    resolved: ResolvedPeriod,
-    actor: Actor,
-  ): Promise<PortfolioAnalysis> {
+  private async analyseClient(clientId: string, resolved: ResolvedPeriod, actor: Actor): Promise<PortfolioAnalysis> {
     const client = await this.prisma.client.findUnique({
       where: { id: clientId },
-      select: { id: true, name: true, market: true, currency: true, ownerId: true, benchmarkId: true },
+      select: { id: true, name: true, market: true, currency: true, ownerId: true, cashBalance: true },
     });
     assertCanAccessClient(actor, client, 'Client');
     if (!client) throw new NotFoundException('Client not found');
 
-    const subject: SubjectMeta = {
-      id: client.id,
-      name: client.name,
-      market: client.market as Market,
-      currency: client.currency || currencyForMarket(client.market as Market),
-      ownerId: client.ownerId,
-    };
-
-    const [openPortfolio, closePortfolio] = await Promise.all([
-      this.history.getPortfolioAsOf(clientId, resolved.from),
-      this.history.getPortfolioAsOf(clientId, resolved.to),
+    const market = client.market as Market;
+    const [measured, attribution] = await Promise.all([
+      this.performance.periodReturn(clientId, resolved),
+      this.insights.clientAttribution(clientId, resolved),
     ]);
-
-    // Reuses the same window-flow construction the client's own Performance
-    // page is measured on, so the return quoted here is the return that page
-    // shows — never a re-derivation. See analytics/calculators/flows.ts.
-    const { valuedWindowFlows, isBulkImportClient } = await import('../analytics/calculators/flows');
-    const { measureXirr } = await import('../analytics/calculators/measured-xirr');
-    const [txns, clientRow, baseline] = await Promise.all([
-      this.prisma.transaction.findMany({
-        // No upper bound: valuedWindowFlows applies the valuation bounds.
-        where: { clientId, date: { gt: resolved.from } },
-        orderBy: { date: 'asc' },
-      }),
-      this.prisma.client.findUnique({
-        where: { id: clientId },
-        select: { includeDividends: true, includeFees: true },
-      }),
-      this.prisma.portfolioBaseline.findUnique({
-        where: { clientId },
-        select: { baselineDate: true },
-      }),
-    ]);
-    // The cash-flow method is retired product-wide: every client is measured
-    // transactionally regardless of what is stored, matching
-    // PerformanceService / PerformanceBaselineService / FamilyPerformanceService.
-    //
-    // The import-artifact filter only applies when this client has a STORED
-    // baseline on the house date — the same gate the reconstruction uses. See
-    // isBulkImportClient.
-    const isHouseBaseline = isBulkImportClient({ baselineDate: baseline?.baselineDate });
-    const interior = valuedWindowFlows(
-      txns,
-      'TRANSACTIONAL',
-      resolved.from,
-      resolved.to,
-      { includeDividends: clientRow?.includeDividends, includeFees: clientRow?.includeFees },
-      isHouseBaseline,
-    );
-    // Securities only at both ends, exactly as PerformanceBaselineService does.
-    // The cash balance is maintained by hand (Set Cash / Deposit / Withdraw write
-    // `Client.cashBalance` and never a ledger row), so it never reaches the flow
-    // series either — leaving it inside the valuations made every cash edit
-    // register as return. See PerformanceBaselineService.openingValue.
-    const flows = [
-      { date: resolved.from, amount: -openPortfolio.holdingsValue },
-      ...interior,
-      { date: resolved.to, amount: closePortfolio.holdingsValue },
-    ];
-
-    // The helper the client's own sheet uses. Compounding over the whole window
-    // instead overstated the return of an account funded partway through it.
-    const measured = measureXirr(flows, resolved.to, { openedOn: resolved.from });
-    const portfolioReturnPct = measured.periodReturn;
-    const returnUnavailableReason =
-      measured.solverReason ?? (portfolioReturnPct === null ? measured.note ?? undefined : undefined);
-
-    const benchmark = await this.benchmarkHistory.windowReturn(
-      undefined,
-      client.benchmarkId,
-      flows,
-      resolved.to,
-      subject.market,
-    );
 
     return this.buildAnalysis(
       'client',
-      subject,
+      { id: client.id, name: client.name, market, currency: client.currency || currencyForMarket(market) },
       resolved,
-      openPortfolio.positions,
-      closePortfolio.positions,
-      openPortfolio.portfolioValue,
-      closePortfolio.portfolioValue,
-      closePortfolio.cash,
-      portfolioReturnPct,
-      returnUnavailableReason,
-      benchmark,
-      txns,
+      measured,
+      attribution,
+      [client],
     );
   }
 
-  // ── FAMILY ──────────────────────────────────────────────────────────────
-
-  private async analyseFamily(
-    familyId: string,
-    resolved: ResolvedPeriod,
-    actor: Actor,
-  ): Promise<PortfolioAnalysis> {
+  private async analyseFamily(familyId: string, resolved: ResolvedPeriod, actor: Actor): Promise<PortfolioAnalysis> {
     const family = await this.prisma.family.findUnique({
       where: { id: familyId },
-      include: { clients: { select: { id: true, market: true } } },
+      include: { clients: { select: { id: true, market: true, cashBalance: true } } },
     });
     assertOwns(actor, family, 'Family');
     if (!family) throw new NotFoundException('Family not found');
 
-    // The verified household return — one XIRR over merged flows, never an
-    // average of members. See FamilyPerformanceService's own doc comment.
-    const familyReturn = await this.familyPerformance.periodReturn(familyId, resolved, actor);
-
-    const subject: SubjectMeta = {
-      id: family.id,
-      name: family.name,
-      market: familyReturn.market,
-      currency: familyReturn.currency,
-      ownerId: family.ownerId,
-    };
-
-    // Aggregate member positions at both ends of the window by symbol — spec
-    // §60: "aggregate holdings by symbol, sector, market value, P&L,
-    // contribution... do not sum individual percentage returns."
-    // Home-book members: the pack is in one currency (common/family-book.ts).
-    const memberIds = homeBookMembers(family, family.clients).map((c) => c.id);
-    const [openPositions, closePositions, txns] = await Promise.all([
-      this.aggregateMemberPositions(memberIds, resolved.from),
-      this.aggregateMemberPositions(memberIds, resolved.to),
-      this.prisma.transaction.findMany({
-        where: { clientId: { in: memberIds }, date: { gt: resolved.from, lt: resolved.to } },
-        orderBy: { date: 'asc' },
-      }),
+    // One XIRR over the household's merged flows, never an average of members.
+    const [measured, attribution] = await Promise.all([
+      this.familyPerformance.periodReturn(familyId, resolved, actor),
+      this.insights.familyAttribution(familyId, resolved, actor),
     ]);
 
     return this.buildAnalysis(
       'family',
-      subject,
+      { id: family.id, name: family.name, market: measured.market, currency: measured.currency },
       resolved,
-      openPositions,
-      closePositions,
-      familyReturn.openingValue,
-      familyReturn.closingValue,
-      // Household cash isn't directly on FamilyPeriodReturn; derive it as
-      // closing value minus invested (closing positions' market value).
-      Math.max(0, familyReturn.closingValue - closePositions.reduce((s, p) => s + p.marketValue, 0)),
-      familyReturn.returnPct,
-      familyReturn.returnReason,
-      familyReturn.benchmark,
-      txns,
+      measured,
+      attribution,
+      // Home-book members: the pack is in one currency (common/family-book.ts).
+      homeBookMembers(family, family.clients),
     );
   }
-
-  /** Sums every member's positions at `date` into one symbol-keyed book. */
-  private async aggregateMemberPositions(
-    memberIds: string[],
-    date: Date,
-  ): Promise<ReconstructedPosition[]> {
-    if (memberIds.length === 0) return [];
-
-    const perMember = await Promise.all(
-      memberIds.map((id) => this.history.getPortfolioAsOf(id, date)),
-    );
-
-    const bySymbol = new Map<string, ReconstructedPosition & { costBasisTotal: number }>();
-    for (const portfolio of perMember) {
-      for (const p of portfolio.positions) {
-        const existing = bySymbol.get(p.ticker);
-        if (!existing) {
-          bySymbol.set(p.ticker, { ...p });
-          continue;
-        }
-        const qty = existing.quantity + p.quantity;
-        const costBasisTotal = existing.costBasisTotal + p.costBasisTotal;
-        existing.quantity = qty;
-        existing.marketValue += p.marketValue;
-        existing.costBasisTotal = costBasisTotal;
-        existing.averageCost = qty > 0 ? costBasisTotal / qty : existing.averageCost;
-        existing.unrealizedGain += p.unrealizedGain;
-      }
-    }
-
-    const total = [...bySymbol.values()].reduce((s, p) => s + p.marketValue, 0) || 1;
-    return [...bySymbol.values()].map((p) => ({ ...p, weight: p.marketValue / total }));
-  }
-
-  // ── SHARED ANALYSIS ─────────────────────────────────────────────────────
 
   private async buildAnalysis(
     subjectType: ReviewSubjectKind,
     subject: SubjectMeta,
     resolved: ResolvedPeriod,
-    openPositions: ReconstructedPosition[],
-    closePositions: ReconstructedPosition[],
-    portfolioValueStart: number,
-    portfolioValueEnd: number,
-    cashValue: number,
-    portfolioReturnPct: number | null,
-    returnUnavailableReason: string | undefined,
-    benchmark: { name: string; interim: number | null } | null,
-    txns: Array<{ type: string; amount: number; ticker: string | null; date: Date }>,
+    measured: MeasuredWindow,
+    attribution: SecurityAttribution,
+    accounts: ReadonlyArray<{ id: string; cashBalance?: number | null }>,
   ): Promise<PortfolioAnalysis> {
-    const warnings: string[] = [];
+    const accountIds = accounts.map((a) => a.id);
+    /**
+     * The recorded balance, not the cash a ledger replay arrives at. A book
+     * with no deposit rows replays every purchase against zero, so replayed
+     * cash floors at 0 whatever the client really holds.
+     *
+     * Only the current balance is kept, so the same amount stands in the
+     * opening value. That leaves the flows and the gain exactly as measured;
+     * booking the balance as a deposit would report money that never moved.
+     */
+    const cashValue = accounts.reduce((sum, a) => sum + (a.cashBalance ?? 0), 0);
+    const portfolioValueStart = measured.openingValue + cashValue;
+    const portfolioValueEnd = measured.closingValue + cashValue;
+    const share = (value: number) => (portfolioValueEnd > 0 ? value / portfolioValueEnd : 0);
 
-    const benchmarkReturnPct = benchmark?.interim ?? null;
-    const differencePct =
-      portfolioReturnPct !== null && benchmarkReturnPct !== null
-        ? portfolioReturnPct - benchmarkReturnPct
-        : null;
+    const [activityOf, actions] = await Promise.all([
+      this.tradesInWindow(accountIds, resolved),
+      this.corporateActions(accountIds, resolved),
+    ]);
+    const nameOf = await this.namesFor([
+      ...attribution.rows.map((r) => r.symbol),
+      ...actions.map((a) => a.symbol),
+    ]);
+    const named = (symbol: string) => ({ symbol, company: nameOf(symbol) });
 
-    const openBySymbol = new Map(openPositions.map((p) => [p.ticker, p]));
-    const closeBySymbol = new Map(closePositions.map((p) => [p.ticker, p]));
-    const allSymbols = new Set([...openBySymbol.keys(), ...closeBySymbol.keys()]);
+    const held = attribution.rows
+      .filter((r) => r.closingValue > 0)
+      .sort((a, b) => b.closingValue - a.closingValue);
+    const largest = (n: number) => share(held.slice(0, n).reduce((sum, r) => sum + r.closingValue, 0));
 
-    // ── Contribution to return: P&L over the window / opening portfolio
-    // value. NOT ranked by the holding's own percentage return — spec §11/§59.
-    const contributions: ContributorRow[] = [];
-    for (const symbol of allSymbols) {
-      const open = openBySymbol.get(symbol);
-      const close = closeBySymbol.get(symbol);
-      const openValue = open?.marketValue ?? 0;
-      const closeValue = close?.marketValue ?? 0;
+    const ranked = (rows: SecurityAttributionRow[]): ContributorRow[] =>
+      rows.slice(0, RANKED_ROWS).map((r) => ({
+        ...named(r.symbol),
+        returnPct: r.returnPct,
+        pnlContribution: r.gain,
+        portfolioContributionPct: r.contribution,
+        weight: share(r.closingValue),
+      }));
 
-      // Net trading cash flow for this symbol inside the window (buys negative
-      // contribution to P&L, sells positive) — so a position that was partly
-      // sold isn't misread as a loss purely because its market value shrank.
-      const symbolFlow = txns
-        .filter((t) => t.ticker === symbol && (t.type === 'BUY' || t.type === 'SELL'))
-        .reduce((s, t) => s + (t.type === 'BUY' ? t.amount : -t.amount), 0);
+    const sectorAllocation = this.sectorRows(attribution.rows, portfolioValueStart, portfolioValueEnd);
+    const moved = sectorAllocation.filter((s) => s.changePct !== null && Math.abs(s.changePct) >= SECTOR_CHANGE_MIN);
+    const byChange = [...moved].sort((a, b) => b.changePct! - a.changePct!);
+    const rise = byChange[0];
+    const fall = byChange[byChange.length - 1];
 
-      const pnlContribution = closeValue - openValue - symbolFlow;
-      if (portfolioValueStart <= 0) continue;
+    const paid = attribution.rows.filter((r) => r.income > 0).sort((a, b) => b.income - a.income);
 
-      const portfolioContributionPct = pnlContribution / portfolioValueStart;
-      const returnPct =
-        open && open.marketValue > 0
-          ? (closeValue - openValue - symbolFlow) / open.marketValue
-          : null;
+    const portfolioReturnPct = measured.returnPct;
+    const benchmarkReturnPct = measured.benchmark?.interim ?? null;
 
-      contributions.push({
-        symbol,
-        company: close?.ticker ?? open?.ticker ?? symbol,
-        returnPct,
-        pnlContribution,
-        portfolioContributionPct,
-        weight: close?.weight ?? 0,
-      });
-    }
-
-    const topContributors = contributions
-      .filter((c) => c.pnlContribution > 0)
-      .sort((a, b) => b.portfolioContributionPct - a.portfolioContributionPct)
-      .slice(0, 3);
-    const topDetractors = contributions
-      .filter((c) => c.pnlContribution < 0)
-      .sort((a, b) => a.portfolioContributionPct - b.portfolioContributionPct)
-      .slice(0, 3);
-
-    // ── Sector allocation and changes.
-    const sectorAllocation = this.sectorRows(openPositions, closePositions, portfolioValueEnd);
-    const topSectors = [...sectorAllocation].sort((a, b) => b.weight - a.weight).slice(0, 3);
-    const sectorMoves = sectorAllocation.filter(
-      (s) => s.changePct !== null && Math.abs(s.changePct) >= MATERIALITY_THRESHOLDS.sectorChangePct,
-    );
-    const largestSectorIncrease =
-      sectorMoves.filter((s) => (s.changePct ?? 0) > 0).sort((a, b) => (b.changePct ?? 0) - (a.changePct ?? 0))[0] ??
-      null;
-    const largestSectorDecrease =
-      sectorMoves.filter((s) => (s.changePct ?? 0) < 0).sort((a, b) => (a.changePct ?? 0) - (b.changePct ?? 0))[0] ??
-      null;
-
-    // ── Material position changes.
-    const { newPositions, exitedPositions, majorAdditions, majorReductions } = this.positionChanges(
-      openBySymbol,
-      closeBySymbol,
-    );
-
-    // ── Concentration.
-    const sortedByWeight = [...closePositions].sort((a, b) => b.marketValue - a.marketValue);
-    const top = (n: number) =>
-      portfolioValueEnd > 0
-        ? sortedByWeight.slice(0, n).reduce((s, p) => s + p.marketValue, 0) / portfolioValueEnd
-        : 0;
-    const sectorSet = new Set(closePositions.map((p) => p.sector || 'Unclassified'));
-
-    // ── Dividends.
-    const dividendTotal = txns.filter((t) => t.type === 'DIVIDEND').reduce((s, t) => s + t.amount, 0);
-    const dividends =
-      portfolioValueStart > 0
-        ? { totalAmount: dividendTotal, isMaterial: dividendTotal / portfolioValueStart >= MATERIALITY_THRESHOLDS.pnlContributionPct }
-        : null;
-
-    // ── Corporate actions in-period, for held symbols.
-    const corporateActions = await this.corporateActionsInPeriod(
-      subjectType,
-      subject.id,
-      resolved.from,
-      resolved.to,
-    );
-
-    const cashWeight = portfolioValueEnd > 0 ? cashValue / portfolioValueEnd : 0;
-
-    // ── Data quality.
     let dataQuality: PortfolioAnalysis['dataQuality'] = 'HIGH';
+    const warnings: string[] = [];
     if (portfolioReturnPct === null) {
       dataQuality = 'LOW';
-      warnings.push(returnUnavailableReason ?? 'Portfolio return could not be measured for this period.');
+      warnings.push(measured.returnReason ?? 'Portfolio return could not be measured for this period.');
     } else if (benchmarkReturnPct === null) {
       dataQuality = 'MEDIUM';
       warnings.push('Benchmark return could not be measured for this period.');
@@ -419,175 +219,181 @@ export class ReviewPackAnalysisService {
 
       portfolioValueStart,
       portfolioValueEnd,
+      netFlows: measured.netFlows,
 
       portfolioReturnPct,
-      returnUnavailableReason,
+      returnUnavailableReason: portfolioReturnPct === null ? measured.returnReason : undefined,
 
-      benchmarkName: benchmark?.name ?? null,
+      benchmarkName: measured.benchmark?.name ?? null,
       benchmarkReturnPct,
-      differencePct,
+      differencePct:
+        portfolioReturnPct !== null && benchmarkReturnPct !== null ? portfolioReturnPct - benchmarkReturnPct : null,
 
-      investmentGainLoss:
-        portfolioReturnPct !== null ? portfolioValueEnd - portfolioValueStart : null,
+      investmentGainLoss: measured.closingValue - measured.openingValue - measured.netFlows,
 
-      cashWeight,
+      cashWeight: share(cashValue),
       cashValue,
 
-      topHoldings: sortedByWeight
-        .slice(0, 5)
-        .map((p) => ({ symbol: p.ticker, company: p.ticker, weight: p.weight })),
-      topContributors,
-      topDetractors,
+      topHoldings: held.slice(0, 5).map((r) => ({ ...named(r.symbol), weight: share(r.closingValue) })),
+      topContributors: ranked(attribution.top),
+      topDetractors: ranked(attribution.bottom),
 
       sectorAllocation,
-      topSectors,
-      largestSectorIncrease,
-      largestSectorDecrease,
+      largestSectorIncrease: rise && rise.changePct! > 0 ? rise : null,
+      largestSectorDecrease: fall && fall.changePct! < 0 ? fall : null,
 
-      newPositions,
-      exitedPositions,
-      majorAdditions,
-      majorReductions,
+      activity: activityOf(attribution.rows, named),
 
       concentration: {
-        numberOfHoldings: closePositions.length,
-        numberOfSectors: sectorSet.size,
-        top1WeightPct: top(1),
-        top5WeightPct: top(5),
-        top10WeightPct: top(10),
+        numberOfHoldings: held.length,
+        numberOfSectors: sectorAllocation.filter((s) => s.weight > 0 && s.sector !== UNCLASSIFIED).length,
+        top1WeightPct: largest(1),
+        top5WeightPct: largest(5),
+        top10WeightPct: largest(10),
       },
 
-      dividends,
-      corporateActions,
+      dividends: {
+        totalAmount: paid.reduce((sum, r) => sum + r.income, 0),
+        payers: paid.map((r) => ({ ...named(r.symbol), amount: r.income })),
+      },
+      corporateActions: actions.map((a) => ({ ...a, ...named(a.symbol) })),
 
       dataQuality,
       warnings,
     };
   }
 
-  private sectorRows(
-    openPositions: ReconstructedPosition[],
-    closePositions: ReconstructedPosition[],
-    portfolioValueEnd: number,
-  ): SectorRow[] {
-    const openTotal = openPositions.reduce((s, p) => s + p.marketValue, 0) || 1;
-    const openBySector = new Map<string, number>();
-    for (const p of openPositions) {
-      const key = p.sector || 'Unclassified';
-      openBySector.set(key, (openBySector.get(key) ?? 0) + p.marketValue);
-    }
-
-    const closeBySector = new Map<string, number>();
-    for (const p of closePositions) {
-      const key = p.sector || 'Unclassified';
-      closeBySector.set(key, (closeBySector.get(key) ?? 0) + p.marketValue);
-    }
-
-    const allSectors = new Set([...openBySector.keys(), ...closeBySector.keys()]);
-    const rows: SectorRow[] = [];
-    for (const sector of allSectors) {
-      const closeValue = closeBySector.get(sector) ?? 0;
-      const openValue = openBySector.get(sector);
-      const weight = portfolioValueEnd > 0 ? closeValue / portfolioValueEnd : 0;
-      const previousWeight = openValue !== undefined ? openValue / openTotal : null;
-      rows.push({
-        sector,
-        weight,
-        previousWeight,
-        changePct: previousWeight !== null ? weight - previousWeight : null,
-        portfolioContributionPct: null,
-      });
-    }
-    return rows.sort((a, b) => b.weight - a.weight);
+  /** Every symbol's display name, read once for the whole pack. */
+  private async namesFor(symbols: string[]): Promise<(symbol: string) => string> {
+    const rows = await this.names.withNames(
+      [...new Set(symbols)].map((symbol) => ({ symbol })),
+      (r) => r.symbol,
+    );
+    const names = new Map(rows.map((r) => [r.symbol, securityDisplayName(r.symbol, r.name)]));
+    return (symbol) => names.get(symbol) ?? securityDisplayName(symbol);
   }
 
-  private positionChanges(
-    openBySymbol: Map<string, ReconstructedPosition>,
-    closeBySymbol: Map<string, ReconstructedPosition>,
-  ): {
-    newPositions: PositionChange[];
-    exitedPositions: PositionChange[];
-    majorAdditions: PositionChange[];
-    majorReductions: PositionChange[];
-  } {
-    const newPositions: PositionChange[] = [];
-    const exitedPositions: PositionChange[] = [];
-    const majorAdditions: PositionChange[] = [];
-    const majorReductions: PositionChange[] = [];
-
-    const allSymbols = new Set([...openBySymbol.keys(), ...closeBySymbol.keys()]);
-    for (const symbol of allSymbols) {
-      const open = openBySymbol.get(symbol);
-      const close = closeBySymbol.get(symbol);
-      const previousWeight = open?.weight ?? 0;
-      const currentWeight = close?.weight ?? 0;
-      const weightChangePct = currentWeight - previousWeight;
-
-      if (!open && close) {
-        if (currentWeight >= MATERIALITY_THRESHOLDS.newPositionMinWeight) {
-          newPositions.push({ symbol, company: close.ticker, kind: 'NEW_POSITION', previousWeight, currentWeight, weightChangePct });
-        }
-        continue;
-      }
-      if (open && !close) {
-        exitedPositions.push({ symbol, company: open.ticker, kind: 'EXITED_POSITION', previousWeight, currentWeight, weightChangePct });
-        continue;
-      }
-      if (!open || !close) continue;
-
-      if (weightChangePct >= MATERIALITY_THRESHOLDS.positionWeightChangePct) {
-        majorAdditions.push({ symbol, company: close.ticker, kind: 'MAJOR_ADDITION', previousWeight, currentWeight, weightChangePct });
-      } else if (weightChangePct <= -MATERIALITY_THRESHOLDS.positionWeightChangePct) {
-        majorReductions.push({ symbol, company: close.ticker, kind: 'MAJOR_REDUCTION', previousWeight, currentWeight, weightChangePct });
-      }
+  /** Sector weights at both ends, on the whole portfolio with cash, as the allocation panel prints them. */
+  private sectorRows(rows: SecurityAttributionRow[], openTotal: number, closeTotal: number): SectorRow[] {
+    const bySector = new Map<string, { open: number; close: number }>();
+    for (const r of rows) {
+      const key = r.sector || UNCLASSIFIED;
+      const s = bySector.get(key) ?? { open: 0, close: 0 };
+      s.open += r.openingValue;
+      s.close += r.closingValue;
+      bySector.set(key, s);
     }
-
-    return { newPositions, exitedPositions, majorAdditions, majorReductions };
+    return [...bySector.entries()]
+      .map(([sector, v]): SectorRow => {
+        const weight = closeTotal > 0 ? v.close / closeTotal : 0;
+        const previousWeight = v.open > 0 && openTotal > 0 ? v.open / openTotal : null;
+        return {
+          sector,
+          weight,
+          previousWeight,
+          changePct: previousWeight !== null ? weight - previousWeight : null,
+          portfolioContributionPct: null,
+        };
+      })
+      .sort((a, b) => b.weight - a.weight);
   }
 
   /**
-   * Corporate actions affecting currently- or previously-held symbols within
-   * the window. Reads CorporateActionLedger (spec §19) — never mentions a
-   * split/bonus as investment gain, since this only surfaces the event, not a
-   * P&L figure for it.
+   * What was bought and sold inside the window, bounded and filtered as the
+   * return's own flows are (see valuedWindowFlows): a 1-July import row is an
+   * opening position, and a trade after the close belongs to the next pack.
    */
-  private async corporateActionsInPeriod(
-    subjectType: ReviewSubjectKind,
-    subjectId: string,
-    from: Date,
-    to: Date,
-  ): Promise<PortfolioAnalysis['corporateActions']> {
-    const clientIds =
-      subjectType === 'client'
-        ? [subjectId]
-        : (
-            await this.prisma.family.findUnique({
-              where: { id: subjectId },
-              select: { market: true, clients: { select: { id: true, market: true } } },
-            }).then((f) => (f ? homeBookMembers(f, f.clients) : []))
-          ).map((c) => c.id);
+  private async tradesInWindow(accountIds: string[], { from, to }: ResolvedPeriod) {
+    const [ledger, baselines] = await Promise.all([
+      this.prisma.transaction.findMany({
+        where: { clientId: { in: accountIds }, type: { in: ['BUY', 'SELL'] }, date: { gt: from } },
+        select: { clientId: true, ticker: true, type: true, amount: true, date: true },
+        orderBy: { date: 'asc' },
+      }),
+      this.prisma.portfolioBaseline.findMany({
+        where: { clientId: { in: accountIds } },
+        select: { clientId: true, baselineDate: true },
+      }),
+    ]);
+    const imported = new Map(baselines.map((b) => [b.clientId, isBulkImportClient(b)]));
+    const now = new Date();
+    const trades = rowsBetweenValuations(ledger, to, valuationCutoff(from, now), valuationCutoff(to, now)).filter(
+      (t) => t.ticker && !isImportArtifact(t, imported.get(t.clientId) ?? false),
+    );
 
-    if (clientIds.length === 0) return [];
+    const bySymbol = new Map<string, { bought: number; sold: number }>();
+    for (const t of trades) {
+      const s = bySymbol.get(t.ticker!) ?? { bought: 0, sold: 0 };
+      if (t.type === 'BUY') s.bought += Math.abs(t.amount);
+      else s.sold += Math.abs(t.amount);
+      bySymbol.set(t.ticker!, s);
+    }
 
+    return (rows: SecurityAttributionRow[], named: (symbol: string) => TradedPosition): PortfolioActivity => {
+      const activity: PortfolioActivity = {
+        newPositions: [],
+        exitedPositions: [],
+        addedTo: [],
+        trimmed: [],
+        openedAndClosed: [],
+        tradeCount: trades.length,
+      };
+      // Largest first: that is the order a sentence names them in.
+      const size = (r: SecurityAttributionRow) => Math.max(r.openingValue, r.closingValue);
+      for (const r of [...rows].sort((a, b) => size(b) - size(a))) {
+        const t = bySymbol.get(r.symbol);
+        // Shares that arrived by a demerger or a rename were not bought.
+        if (!t) continue;
+        const opened = r.openingValue > 0;
+        const closed = r.closingValue > 0;
+        if (!opened && closed) activity.newPositions.push(named(r.symbol));
+        else if (opened && !closed) activity.exitedPositions.push(named(r.symbol));
+        else if (!opened) activity.openedAndClosed.push(named(r.symbol));
+        else if (t.bought > t.sold) activity.addedTo.push(named(r.symbol));
+        else if (t.sold > t.bought) activity.trimmed.push(named(r.symbol));
+      }
+      return activity;
+    };
+  }
+
+  /** Splits, demergers and the like that were applied to these accounts in the window. */
+  private async corporateActions(
+    accountIds: string[],
+    { from, to }: ResolvedPeriod,
+  ): Promise<Array<{ symbol: string; actionType: string; effectiveDate: Date }>> {
+    if (accountIds.length === 0) return [];
     const rows = await this.prisma.corporateActionLedger.findMany({
       where: {
-        clientId: { in: clientIds },
-        corporateAction: { effectiveDate: { gte: from, lte: to } },
+        clientId: { in: accountIds },
+        status: 'APPLIED',
+        corporateAction: { effectiveDate: { gt: from, lte: to } },
       },
-      include: { corporateAction: { select: { actionType: true, effectiveDate: true } } },
-      distinct: ['symbol'],
+      select: { symbol: true, corporateAction: { select: { actionType: true, effectiveDate: true } } },
     });
 
-    return rows.map((r) => ({
-      symbol: r.symbol,
-      company: r.symbol,
-      actionType: r.corporateAction.actionType,
-      effectiveDate: r.corporateAction.effectiveDate,
-    }));
+    // A household can hold one name in several accounts; the action happened once.
+    const once = new Map<string, { symbol: string; actionType: string; effectiveDate: Date }>();
+    for (const { symbol, corporateAction: a } of rows) {
+      if (CASH_PAYMENTS.has(a.actionType)) continue;
+      once.set(`${symbol}|${a.actionType}|${a.effectiveDate.getTime()}`, {
+        symbol,
+        actionType: a.actionType,
+        effectiveDate: a.effectiveDate,
+      });
+    }
+    return [...once.values()].sort((a, b) => a.effectiveDate.getTime() - b.effectiveDate.getTime());
   }
 
   /** Shapes the verified analysis into the compact, AI-facing input. */
   buildCommentaryInput(analysis: PortfolioAnalysis): CommentaryInput {
+    const contributor = (c: ContributorRow) => ({
+      company: c.company,
+      portfolioContributionPct: c.portfolioContributionPct,
+      weight: c.weight,
+    });
+    const companies = (rows: ReadonlyArray<{ company: string }>) => rows.map((r) => r.company);
+    const { activity } = analysis;
+
     return {
       subjectType: analysis.subjectType,
       subjectName: analysis.subjectName,
@@ -599,6 +405,7 @@ export class ReviewPackAnalysisService {
 
       portfolioValueStart: analysis.portfolioValueStart,
       portfolioValueEnd: analysis.portfolioValueEnd,
+      netFlows: analysis.netFlows,
       portfolioReturn: analysis.portfolioReturnPct,
       benchmarkName: analysis.benchmarkName,
       benchmarkReturn: analysis.benchmarkReturnPct,
@@ -608,37 +415,31 @@ export class ReviewPackAnalysisService {
       numberOfSectors: analysis.concentration.numberOfSectors,
       cashWeight: analysis.cashWeight,
 
-      topHoldings: analysis.topHoldings,
-      topContributors: analysis.topContributors.map((c) => ({
-        symbol: c.symbol,
-        company: c.company,
-        portfolioContributionPct: c.portfolioContributionPct,
-        weight: c.weight,
-      })),
-      topDetractors: analysis.topDetractors.map((c) => ({
-        symbol: c.symbol,
-        company: c.company,
-        portfolioContributionPct: c.portfolioContributionPct,
-        weight: c.weight,
-      })),
+      topHoldings: analysis.topHoldings.map((h) => ({ company: h.company, weight: h.weight })),
+      topContributors: analysis.topContributors.map(contributor),
+      topDetractors: analysis.topDetractors.map(contributor),
 
-      sectorAllocation: analysis.topSectors.map((s) => ({ sector: s.sector, weight: s.weight })),
+      sectorAllocation: analysis.sectorAllocation
+        .filter((s) => s.weight > 0 && s.sector !== UNCLASSIFIED)
+        .slice(0, 3)
+        .map((s) => ({ sector: s.sector, weight: s.weight })),
       sectorChanges: [analysis.largestSectorIncrease, analysis.largestSectorDecrease]
         .filter((s): s is SectorRow => s !== null)
         .map((s) => ({ sector: s.sector, changePct: s.changePct ?? 0 })),
 
-      newPositions: analysis.newPositions.map((p) => p.company),
-      exitedPositions: analysis.exitedPositions.map((p) => p.company),
-      majorAdditions: analysis.majorAdditions.map((p) => p.company),
-      majorReductions: analysis.majorReductions.map((p) => p.company),
+      activity: {
+        newPositions: companies(activity.newPositions),
+        exitedPositions: companies(activity.exitedPositions),
+        addedTo: companies(activity.addedTo),
+        trimmed: companies(activity.trimmed),
+        openedAndClosed: companies(activity.openedAndClosed),
+        tradeCount: activity.tradeCount,
+      },
 
-      dividendsMaterial: analysis.dividends?.isMaterial ?? false,
+      dividendPayers: companies(analysis.dividends.payers),
       corporateActions: analysis.corporateActions.map((c) => ({ company: c.company, actionType: c.actionType })),
 
       concentration: analysis.concentration,
-
-      macroData: [],
-      macroEvents: [],
 
       dataQuality: analysis.dataQuality,
       warnings: analysis.warnings,

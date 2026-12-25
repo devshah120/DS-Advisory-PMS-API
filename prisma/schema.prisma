@@ -936,6 +936,12 @@ model ReviewPack {
   positioningCommentary String?
   keyPoints             String[] @default([])
 
+  /// The Market & Macro section as this pack prints it: { format, highlights,
+  /// from, to, source } (review-pack/macro/macro.types.ts). The pack keeps its
+  /// own copy, so editing the shared note later never changes a pack that was
+  /// already approved. `macroCommentary` is the same content as plain text.
+  macro Json?
+
   /// HIGH | MEDIUM | LOW — set by ReviewPackAnalysisService from how much of the
   /// underlying data was actually measurable. Never invented by the AI.
   dataQuality String
@@ -996,6 +1002,43 @@ model ReviewPackVersion {
 
   @@index([reviewPackId])
   @@map("review_pack_versions")
+}
+
+/// Market commentary written once for a period and reused by every review pack
+/// of one manager's book.
+///
+/// Matched on the period's dates, not its label: two custom ranges have no
+/// label in common, and "QTD" is a different window every day. One note per
+/// owner, workspace and window is enforced in MacroCommentaryService, because
+/// a Mongo unique index only exists after a `db push`.
+model MacroCommentaryNote {
+  id String @id @default(cuid()) @map("_id")
+
+  /// "US" | "INDIA" | "GLOBAL". GLOBAL answers for a book with no note of its own.
+  workspace   String
+  /// "Q4 CY26", or the dates of a custom range.
+  periodLabel String
+  /// The close the period opens on, and its last day.
+  startDate   DateTime
+  endDate     DateTime
+
+  /// "bullets" | "paragraph".
+  summaryFormat String @default("bullets")
+  /// [{ title, body, sentiment: "positive" | "negative" | "neutral" }]
+  highlights    Json
+  /// The market moves over the period when the note was saved.
+  macroSnapshot Json?
+  /// "curated" once a person has saved it; "auto_drafted" when saved as drafted.
+  source        String @default("curated")
+
+  /// The manager whose clients' packs use this note. See common/ownership-scope.ts.
+  ownerId   String?
+  updatedBy String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([ownerId, workspace, startDate])
+  @@map("macro_commentary_notes")
 }
 
 /// Cached macro/economic observations, refreshed on a schedule rather than

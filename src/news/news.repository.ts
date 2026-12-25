@@ -52,6 +52,22 @@ export class NewsRepository {
     });
   }
 
+  /** Press headlines published inside a period, newest first. Filings are company business. */
+  async titlesBetween(
+    market: Market,
+    tickers: string[],
+    from: Date,
+    to: Date,
+  ): Promise<Array<Pick<NewsArticle, 'title' | 'publisher' | 'publishedAt'>>> {
+    if (tickers.length === 0) return [];
+    const end = new Date(to.getTime() + 86_400_000);
+    return this.prisma.newsArticle.findMany({
+      where: { market, kind: 'NEWS', ticker: { in: tickers }, publishedAt: { gte: from, lt: end } },
+      select: { title: true, publisher: true, publishedAt: true },
+      orderBy: { publishedAt: 'desc' },
+    });
+  }
+
   /**
    * Upserts fetched stories, keyed on url. Returns how many rows were new,
    * which is what the refresh reports — "48 new stories" is meaningful,

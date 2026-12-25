@@ -1,6 +1,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { jsPDF } from 'jspdf';
+import type { CellDef, CellHookData } from 'jspdf-autotable';
+import { displaySymbol } from '../common/market-scope';
 
 /**
  * The firm's PDF furniture — the masthead, the identity block, the footer and
@@ -258,6 +260,26 @@ export function newDoc(orientation: 'portrait' | 'landscape' = 'portrait'): jsPD
   return doc;
 }
 
+/**
+ * Breaks text into lines no wider than `width`, measured at the size and style
+ * it will be drawn in, and leaves the document set to them.
+ *
+ * `splitTextToSize` measures at whatever size happens to be current. The review
+ * pack wrapped its commentary while the size was still the 7pt of a caption and
+ * drew it at 9pt, so every line ran out through the side of its box.
+ */
+export function wrapText(
+  doc: jsPDF,
+  text: string,
+  width: number,
+  size: number,
+  style: FontStyle = 'normal',
+): string[] {
+  doc.setFont(PDF_FONT, style);
+  doc.setFontSize(size);
+  return doc.splitTextToSize(text, width) as string[];
+}
+
 /* ── Furniture ──────────────────────────────────────────────────────────── */
 
 /**
@@ -285,6 +307,9 @@ export function drawBanner(doc: jsPDF, docType?: string): number {
   return h + 20;
 }
 
+/** jsPDF's own line spacing at the 14pt the subject's name is set in. */
+const NAME_LINE_H = 14 * 1.15;
+
 /**
  * Who the statement is for, when it was struck, and the window it covers.
  * The sub-line is wrapped rather than clipped.
@@ -297,19 +322,22 @@ export function drawIdentity(
   y: number,
   stamp = 'Statement as at',
 ): number {
-  doc.setFont(PDF_FONT, 'bold');
-  doc.setFontSize(14);
-  doc.setTextColor(...INK);
-  doc.text(subject, MARGIN, y);
-
   doc.setFont(PDF_FONT, 'normal');
   doc.setFontSize(10);
   doc.setTextColor(...MUTED);
-  doc.text(`${stamp} ${fmtDate(asOf)}`, pageW(doc) - MARGIN, y, { align: 'right' });
+  const stamped = `${stamp} ${fmtDate(asOf)}`;
+  doc.text(stamped, pageW(doc) - MARGIN, y, { align: 'right' });
 
-  let cursor = y + 15;
+  // A long name wraps before it reaches the date.
+  const nameW = pageW(doc) - MARGIN * 2 - doc.getTextWidth(stamped) - 16;
+  const name = wrapText(doc, subject, nameW, 14, 'bold');
+  doc.setTextColor(...INK);
+  doc.text(name, MARGIN, y);
 
-  const wrapped = doc.splitTextToSize(subLine, pageW(doc) - MARGIN * 2);
+  let cursor = y + 15 + (name.length - 1) * NAME_LINE_H;
+
+  const wrapped = wrapText(doc, subLine, pageW(doc) - MARGIN * 2, 10);
+  doc.setTextColor(...MUTED);
   doc.text(wrapped, MARGIN, cursor);
   cursor += wrapped.length * 12;
 
@@ -401,9 +429,7 @@ export function drawFooter(
 ): void {
   const lines: string[] = [...notes, DISCLAIMER];
 
-  doc.setFont(PDF_FONT, 'italic');
-  doc.setFontSize(8);
-  const wrapped = lines.flatMap((l) => doc.splitTextToSize(l, pageW(doc) - MARGIN * 2) as string[]);
+  const wrapped = lines.flatMap((l) => wrapText(doc, l, pageW(doc) - MARGIN * 2, 8, 'italic'));
   const needed = wrapped.length * 10 + 20;
 
   let cursor = y + 14;
@@ -473,4 +499,48 @@ export function drawSectionTitle(doc: jsPDF, title: string, y: number, minBodyH 
 export function fileSlug(subject: string, kind: string, asOf: Date): string {
   const name = subject.replace(/[^\w]+/g, '_').replace(/^_|_$/g, '').toLowerCase();
   return `${name}-${kind}-${asOf.toISOString().slice(0, 10)}`;
+}
+
+// ── Holding cells: the name leads, the ticker sits small beneath ─────────────
+
+/** Point size of the ticker line under a holding's name. */
+const HOLDING_CODE_SIZE = 6.5;
+/** Space between the name's last line and the ticker. */
+const HOLDING_CODE_GAP = 1.5;
+
+/** An autoTable cell that carries the ticker for `drawHoldingCode` to print. */
+type HoldingCellDef = CellDef & { holdingCode?: string };
+
+/**
+ * A table cell for a holding: its name in the cell's own font, with the ticker
+ * small and muted beneath it. The cell's bottom padding grows by one small line
+ * to make room; the table must call `drawHoldingCode` from `didDrawCell` to
+ * print the ticker there. `name` is a display name already.
+ */
+export function holdingCell(
+  symbol: string,
+  name: string,
+  pad: { top: number; bottom: number; left: number; right: number },
+): HoldingCellDef {
+  const code = displaySymbol(symbol);
+  const showCode = code !== name;
+  return {
+    content: name,
+    styles: {
+      cellPadding: showCode ? { ...pad, bottom: pad.bottom + HOLDING_CODE_SIZE + HOLDING_CODE_GAP } : pad,
+    },
+    holdingCode: showCode ? code : undefined,
+  };
+}
+
+/** `didDrawCell` hook for tables built with `holdingCell`. Safe on any cell. */
+export function drawHoldingCode(data: CellHookData): void {
+  const code = (data.cell.raw as HoldingCellDef | null)?.holdingCode;
+  if (!code || data.section !== 'body') return;
+  const doc = data.doc as jsPDF;
+  const baseBottom = data.cell.padding('bottom') - HOLDING_CODE_SIZE - HOLDING_CODE_GAP;
+  doc.setFont(PDF_FONT, 'normal');
+  doc.setFontSize(HOLDING_CODE_SIZE);
+  doc.setTextColor(...MUTED);
+  doc.text(code, data.cell.x + data.cell.padding('left'), data.cell.y + data.cell.height - baseBottom - 1);
 }

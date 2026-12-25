@@ -4,8 +4,8 @@ import { AICommentaryProvider } from './ai-commentary-provider.interface';
 import { AICommentaryOutput, CommentaryInput } from '../review-pack.types';
 
 /**
- * The system prompt — spec §36, verbatim. Do not soften or paraphrase any
- * clause here; each one closes a specific failure mode (invented numbers,
+ * The system prompt — spec §36, plus the naming and wording rules every pack
+ * follows. Do not soften or paraphrase any clause here; each one closes a specific failure mode (invented numbers,
  * investment advice, mentioning the software stack) called out elsewhere in
  * the spec.
  */
@@ -53,11 +53,23 @@ provided.
 The portfolio's Deployable Cash is an internal allocation measure and
 must never be described as a client deposit or withdrawal.
 
-Return ONLY a JSON object with exactly these keys: portfolio_commentary,
-market_macro_commentary, positioning_commentary, headline, key_points
-(an array of short strings). No markdown, no code fences, no other text.`;
+Refer to securities by the company names supplied, never by a ticker.
 
-export const PROMPT_VERSION = 'review-pack-v1';
+Write lists with a comma before the final "and": A, B, and C.
+
+Call the holdings that lost money "draggers".
+
+A holding whose weight changed was not necessarily traded. Describe trades
+only from the "activity" field.
+
+Do not write about markets, interest rates or the economy. That section is
+written separately.
+
+Return ONLY a JSON object with exactly these keys: portfolio_commentary,
+positioning_commentary, headline, key_points (an array of short strings). No markdown, no code fences, no other text.`;
+
+/** Changes when the commentary rules do. A pack written under an older one is offered for regeneration. */
+export const PROMPT_VERSION = 'review-pack-v2';
 
 /**
  * Primary AI provider — Google Gemini (spec §33). A single REST call to the
@@ -139,7 +151,6 @@ export class GeminiCommentaryProvider implements AICommentaryProvider {
     if (
       !v ||
       typeof v.portfolio_commentary !== 'string' ||
-      typeof v.market_macro_commentary !== 'string' ||
       typeof v.positioning_commentary !== 'string' ||
       typeof v.headline !== 'string' ||
       !Array.isArray(v.key_points)
