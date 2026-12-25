@@ -46,7 +46,7 @@ async function main() {
       const own = await dashboard.getOverview(b.market, SUPER);
       const factor = b.factor;
       expected += own.totalAUM * factor;
-      console.log(`  ${b.market.padEnd(5)} AUM ${money(own.totalAUM)} ${b.currency} → ${money(b.marketValueBase)} ${base}  weight ${pct(b.weight)}`);
+      console.log(`  ${b.market.padEnd(5)} AUM ${money(own.totalAUM)} ${b.currency} → ${money(b.portfolioValueBase)} ${base}  weight ${pct(b.weight)}`);
     }
     const drift = Math.abs(expected - o.totalAUM) / Math.max(1, o.totalAUM);
     console.log(`  total AUM ${money(o.totalAUM)} ${base}, cash ${money(o.totalCash)}; holdings ${o.numHoldings}, sectors ${o.sectorAllocation.length}`);

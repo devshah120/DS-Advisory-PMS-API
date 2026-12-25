@@ -109,8 +109,11 @@ export class DashboardService {
     // sold-out name sit in top holdings at $0.
     const open = stored.filter((h) => Math.abs(h.quantity) > 1e-9);
     const holdings = await this.withLiveMarketValue(open, currencyForMarket(market));
-    const totalAUM = holdings.reduce((sum, h) => sum + h.marketValue, 0);
+    const holdingsValue = holdings.reduce((sum, h) => sum + h.marketValue, 0);
     const totalCash = cashAgg._sum.cashBalance ?? 0;
+    // AUM is everything under management: securities AND the cash beside them.
+    // Every weight on the dashboard divides by it, as the house exposure does.
+    const totalAUM = holdingsValue + totalCash;
     const dayChanges = await this.dayChangesForTickers(holdings.map((h) => h.ticker), currencyForMarket(market));
     const movers = this.dailyMovers(holdings, dayChanges);
 
@@ -120,8 +123,12 @@ export class DashboardService {
       // which can be a render ahead of the response it is labelling.
       market,
       currency: currencyForMarket(market),
+      /** Holdings plus cash. */
       totalAUM,
+      /** The securities alone, at live prices. */
+      holdingsValue,
       // Cash the house holds across every client — deployable, not yet invested.
+      // Already inside totalAUM: never add the two together.
       totalCash,
       numClients: clients.length,
       numHoldings: holdings.length,

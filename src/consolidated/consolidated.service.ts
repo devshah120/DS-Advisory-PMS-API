@@ -191,19 +191,21 @@ export class ConsolidatedService {
         factor: f,
         accounts: b.numClients,
         holdings: b.numHoldings,
-        marketValue: b.totalAUM,
+        marketValue: b.holdingsValue,
         cash: b.totalCash,
-        portfolioValue: b.totalAUM + b.totalCash,
-        marketValueBase: b.totalAUM * f,
+        // The book's AUM: holdings and cash.
+        portfolioValue: b.totalAUM,
+        marketValueBase: b.holdingsValue * f,
         cashBase: b.totalCash * f,
-        portfolioValueBase: (b.totalAUM + b.totalCash) * f,
+        portfolioValueBase: b.totalAUM * f,
         weight: 0,
       };
     });
-    const totalAUM = split.reduce((s, b) => s + b.marketValueBase, 0);
+    // AUM is holdings plus cash, as on each book's own dashboard.
+    const holdingsValue = split.reduce((s, b) => s + b.marketValueBase, 0);
     const totalCash = split.reduce((s, b) => s + b.cashBase, 0);
-    const totalAssets = totalAUM + totalCash;
-    for (const b of split) b.weight = totalAssets > 0 ? b.portfolioValueBase / totalAssets : 0;
+    const totalAUM = holdingsValue + totalCash;
+    for (const b of split) b.weight = totalAUM > 0 ? b.portfolioValueBase / totalAUM : 0;
 
     // Movers: the % is the security's own, so it needs no conversion; the
     // price stays in the security's currency and says which.
@@ -237,6 +239,7 @@ export class ConsolidatedService {
       currency: base,
       fx,
       totalAUM,
+      holdingsValue,
       totalCash,
       numClients: split.reduce((s, b) => s + b.accounts, 0),
       numHoldings: split.reduce((s, b) => s + b.holdings, 0),
