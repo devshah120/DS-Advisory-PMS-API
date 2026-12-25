@@ -1,4 +1,10 @@
-import { absorbPrefundedCash, computeProratedFee, FeeLedgerEntry } from './fee-proration';
+import {
+  absorbPrefundedCash,
+  averageDailyBase,
+  billableFlows,
+  computeProratedFee,
+  FeeLedgerEntry,
+} from './fee-proration';
 
 const d = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
 
@@ -65,6 +71,31 @@ describe('absorbPrefundedCash', () => {
   it('passes the ledger through untouched when there is no opening cash', () => {
     const ledger = [buy(500_000, '2026-07-02')];
     expect(absorbPrefundedCash(ledger, 0)).toEqual(ledger);
+  });
+});
+
+describe('billableFlows', () => {
+  it('drops 1-July buys only for a client the bulk import covered', () => {
+    const ledger = [buy(500_000, '2026-07-01'), buy(300_000, '2026-07-02')];
+
+    expect(billableFlows(ledger, { bulkImport: true, openingCash: 0 })).toEqual([ledger[1]]);
+    expect(billableFlows(ledger, { bulkImport: false, openingCash: 0 })).toEqual(ledger);
+  });
+
+  it('keeps a 1-July sell, which the import never wrote', () => {
+    const ledger = [sell(100_000, '2026-07-01')];
+    expect(billableFlows(ledger, { bulkImport: true, openingCash: 0 })).toEqual(ledger);
+  });
+
+  it('does not let an imported position use up the opening cash', () => {
+    const ledger = [buy(500_000, '2026-07-01'), buy(200_000, '2026-08-01')];
+    expect(billableFlows(ledger, { bulkImport: true, openingCash: 200_000 })).toHaveLength(0);
+  });
+
+  it('spends opening cash on a real 1-July buy before a later one', () => {
+    const ledger = [buy(500_000, '2026-07-01'), buy(200_000, '2026-08-01')];
+    const out = billableFlows(ledger, { bulkImport: false, openingCash: 200_000 });
+    expect(out.map((r) => r.amount)).toEqual([300_000, 200_000]);
   });
 });
 
@@ -147,11 +178,22 @@ describe('computeProratedFee', () => {
     const r = computeProratedFee({
       ...base,
       openingValue: 10_000_000,
-      ledger: [buy(10_000_000, '2026-07-01')],
+      ledger: billableFlows([buy(10_000_000, '2026-07-01')], { bulkImport: true, openingCash: 0 }),
     });
 
     expect(r.feeAmount).toBeCloseTo(50_000, 2);
     expect(r.segments).toHaveLength(1);
+  });
+
+  it('bills a real 1-July purchase from the first day of the quarter', () => {
+    const r = computeProratedFee({
+      ...base,
+      openingValue: 0,
+      ledger: billableFlows([buy(10_000_000, '2026-07-01')], { bulkImport: false, openingCash: 0 }),
+    });
+
+    expect(r.segments).toEqual([expect.objectContaining({ kind: 'flow', days: 92 })]);
+    expect(r.feeAmount).toBeCloseTo(50_000, 2);
   });
 
   it('still prorates a mandate that began mid-quarter', () => {
@@ -281,5 +323,40 @@ describe('computeProratedFee', () => {
 
     // billableValue is the capital actually charged against.
     expect(r.billableValue).toBeCloseTo(14_000_000, 2);
+  });
+});
+
+describe('averageDailyBase', () => {
+  /** The check a reader makes by hand from one row of the Fee Schedule. */
+  const byHand = (average: number, ratePercent: number, days: number, quarterDays: number) =>
+    average * (ratePercent / 100 / 4) * (days / quarterDays);
+
+  it('reproduces the fee whatever moved during the quarter', () => {
+    const r = computeProratedFee({
+      ...base,
+      openingValue: 10_000_000,
+      ledger: [buy(5_000_000, '2026-08-01'), sell(1_000_000, '2026-09-11')],
+    });
+    const average = averageDailyBase({ ...r, portfolioValue: r.billableValue })!;
+    // Neither the opening value nor the closing capital: the days decide.
+    expect(average).toBeCloseTo((10_000_000 * 92 + 5_000_000 * 61 - 1_000_000 * 20) / 92, 4);
+    expect(byHand(average, 2, r.daysBilled, r.daysInQuarter)).toBeCloseTo(r.feeAmount, 6);
+  });
+
+  it('reproduces the fee of a mandate that began mid-quarter', () => {
+    const r = computeProratedFee({
+      ...base,
+      inceptionDate: d('2026-08-15'),
+      openingValue: 0,
+      ledger: [buy(4_000_000, '2026-08-20')],
+    });
+    const average = averageDailyBase({ ...r, portfolioValue: r.billableValue })!;
+    expect(r.daysBilled).toBe(47);
+    expect(byHand(average, 2, r.daysBilled, r.daysInQuarter)).toBeCloseTo(r.feeAmount, 6);
+  });
+
+  it('is the one value billed on a row frozen before segments, and null when no day was billed', () => {
+    expect(averageDailyBase({ segments: [], daysBilled: 92, portfolioValue: 1_200_000 })).toBe(1_200_000);
+    expect(averageDailyBase({ segments: [], daysBilled: 0, portfolioValue: 1_200_000 })).toBeNull();
   });
 });

@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { HistoricalPriceService } from '../historical-price/historical-price.service';
 import { benchmarkXirr, capitalStartDate, CashFlow } from '../analytics/calculators/xirr';
+import { growthFactor, growthToClose, movedOn } from '../analytics/calculators/growth';
 import { DEFAULT_MARKET, MARKETS, Market } from '../common/market-scope';
 import { weekdaysBetween } from './equity-curve';
 
@@ -60,9 +61,30 @@ export class BenchmarkHistoryService {
       };
     }
 
+    /**
+     * What the same money would be worth in the index, solved the way
+     * `measureXirr` solves the portfolio in the two cases an annual rate cannot
+     * answer: money that moved on the closing day, and a span too short for the
+     * rate to fall inside the solver's bracket. Alpha needs both sides on one
+     * method.
+     */
+    const interior = flows.slice(0, -1);
+    const indexGrowth = (solve: typeof growthFactor) => {
+      const units = interior.reduce((s, f, i) => s - f.amount / (closes[i] as number), 0);
+      const g = solve(interior, units * terminalClose, asOf);
+      return g === null ? null : g - 1;
+    };
+
     const result = benchmarkXirr(flows, closes as number[], terminalClose, asOf);
     if (result.status !== 'ok') {
-      return { code: bm.code, name: bm.name, xirr: null, interim: null, reason: result.reason };
+      const interim = indexGrowth(growthFactor);
+      return {
+        code: bm.code,
+        name: bm.name,
+        xirr: null,
+        interim,
+        reason: interim === null ? result.reason : undefined,
+      };
     }
 
     // From the first flow that moves money, not the window's nominal start, so
@@ -70,7 +92,10 @@ export class BenchmarkHistoryService {
     // invested days the portfolio's own period return uses. See capitalStartDate.
     const start = capitalStartDate(flows) ?? flows[0].date;
     const days = Math.max(1, (asOf.getTime() - start.getTime()) / 86_400_000);
-    const interim = (1 + result.rate) ** (days / 365) - 1;
+    const sameDay = movedOn(interior, asOf)
+      ? indexGrowth((f, terminal, at) => growthToClose(f, terminal, at, flows[0].date))
+      : null;
+    const interim = sameDay ?? (1 + result.rate) ** (days / 365) - 1;
 
     return { code: bm.code, name: bm.name, xirr: result.rate, interim };
   }

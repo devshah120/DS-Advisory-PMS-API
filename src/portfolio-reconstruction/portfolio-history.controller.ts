@@ -17,6 +17,7 @@ import { PrismaService } from '../common/prisma/prisma.service';
 import { Actor, assertCanAccessClient } from '../common/ownership-scope';
 import { parseAssetScope } from '../common/asset-class';
 import { SecurityNamesService } from './security-names.service';
+import { loadSubjectInception } from './account-funding';
 
 type AuthedRequest = { user: Actor };
 
@@ -57,18 +58,18 @@ export class PortfolioHistoryController {
   }
 
   /**
-   * The mandate's own start date — `Client.inceptionDate` — so a client whose
-   * history genuinely begins after the house floor (see periods.ts) is never
-   * credited with, or clamped to, history it cannot have. Every client at or
-   * before the house floor (every one seeded so far) is unaffected: the house
-   * date still wins in `effectiveInception`.
+   * Where this account's history opens: the day its money arrived (see
+   * fundedInception), so a client funded after the house floor (periods.ts) is
+   * never credited with, or clamped to, history it cannot have. The typed
+   * `Client.inceptionDate` stands in only while the account holds nothing. An
+   * account holding positions at the 30-June close opens there.
    */
   private async clientInceptionFor(clientId: string): Promise<Date | undefined> {
     const client = await this.prisma.client.findUnique({
       where: { id: clientId },
-      select: { inceptionDate: true },
+      select: { id: true, inceptionDate: true },
     });
-    return client?.inceptionDate;
+    return client ? (await loadSubjectInception(this.prisma, [client])).floor : undefined;
   }
 
   /**

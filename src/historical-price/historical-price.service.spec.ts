@@ -219,6 +219,30 @@ describe('HistoricalPriceService.resolveClose', () => {
   });
 });
 
+describe('HistoricalPriceService.closeSeries', () => {
+  beforeAll(() => {
+    jest.useFakeTimers({ now: new Date('2026-10-07T12:00:00Z'), doNotFake: ['nextTick', 'setImmediate'] });
+  });
+  afterAll(() => jest.useRealTimers());
+
+  it('values a session with no quote for one ticker at its last close, never at zero', async () => {
+    const sessions = ['2026-09-29', '2026-09-30', '2026-10-01'];
+    const rows = [
+      ...sessions.map((s, i) => ({ ...bar(s, 100 + i), symbol: 'AAA.NS' })),
+      // BBB has nothing for 30-Sep, and the provider has nothing either.
+      { ...bar('2026-09-29', 50), symbol: 'BBB.NS' },
+      { ...bar('2026-10-01', 52), symbol: 'BBB.NS' },
+    ];
+    const prisma = { priceBar: { findMany: async () => rows } } as unknown as PrismaService;
+    const svc = new HistoricalPriceService(prisma, fakeMarket([]));
+
+    const series = await svc.closeSeries(['AAA.NS', 'BBB.NS'], d(sessions[0]), d(sessions[2]), sessions);
+    const nav = sessions.map((s) => 10 * series.get('AAA.NS')!.at(d(s))! + 20 * series.get('BBB.NS')!.at(d(s))!);
+
+    expect(nav).toEqual([10 * 100 + 20 * 50, 10 * 101 + 20 * 50, 10 * 102 + 20 * 52]);
+  });
+});
+
 describe('MarketService.history split un-adjustment', () => {
   /** NVDA around its 10:1 split on 2024-06-10, exactly as Yahoo's chart API returns it. */
   const nvda = {

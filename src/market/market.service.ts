@@ -169,6 +169,19 @@ function mergeBars(archive: DailyClose[], preferred: DailyClose[]): DailyClose[]
   return sortBars(byDate);
 }
 
+/** How long one set of live prices serves every screen. */
+export const QUOTE_WINDOW_MS = 2 * 60 * 1000;
+
+/** The start of the quote window `now` falls in: the time a valuation's prices are stamped with. */
+export function quoteWindowStart(now: number = Date.now()): Date {
+  return new Date(now - (now % QUOTE_WINDOW_MS));
+}
+
+/** When every price fetched in the current window expires, whenever in it each was fetched. */
+export function quoteWindowEnd(now: number = Date.now()): number {
+  return quoteWindowStart(now).getTime() + QUOTE_WINDOW_MS;
+}
+
 @Injectable()
 export class MarketService {
   private readonly logger = new Logger(MarketService.name);
@@ -179,8 +192,12 @@ export class MarketService {
   // lifetime. Kept short so "Last Price" tracks the market during the
   // session; still long enough to collapse a fast-typing user's per-keystroke
   // lookups and the burst of identical calls one holdings list fires.
+  //
+  // Every quote expires at the same moment (see quoteWindowEnd), so all the
+  // screens that value a book inside one window use one set of prices.
   private readonly cache = new Map<string, { value: LookupResult; expiresAt: number }>();
-  private static readonly CACHE_TTL_MS = 2 * 60 * 1000;
+  /** Lookups under way, so two requests that miss together get one answer. */
+  private readonly pending = new Map<string, Promise<LookupResult>>();
 
   // The last answer that carried a price, kept past the cache's lifetime. When
   // Yahoo refuses a refresh, a quote from earlier today is a better answer than
@@ -268,10 +285,20 @@ export class MarketService {
     const cached = this.cache.get(ticker);
     if (cached && cached.expiresAt > Date.now()) return cached.value;
 
+    const key = `${ticker}|${market ?? ''}`;
+    const underWay = this.pending.get(key);
+    if (underWay) return underWay;
+    const fetched = this.fetchQuote(input, ticker, market).finally(() => this.pending.delete(key));
+    this.pending.set(key, fetched);
+    return fetched;
+  }
+
+  /** `lookup` past its cache: the provider, its fallbacks, and what each failure means. */
+  private async fetchQuote(input: string, ticker: string, market?: Market): Promise<LookupResult> {
     if (isMutualFundSymbol(ticker)) {
       const fund = await this.fromAmfi(ticker);
       if (!fund) throw new NotFoundException(`No mutual fund with ISIN "${ticker}" in AMFI's NAV list`);
-      this.cache.set(ticker, { value: fund, expiresAt: Date.now() + MarketService.CACHE_TTL_MS });
+      this.cache.set(ticker, { value: fund, expiresAt: quoteWindowEnd() });
       return fund;
     }
 
@@ -306,7 +333,7 @@ export class MarketService {
 
     this.cache.set(ticker, {
       value: result,
-      expiresAt: Date.now() + MarketService.CACHE_TTL_MS,
+      expiresAt: quoteWindowEnd(),
     });
     if (typeof result.currentPrice === 'number') this.lastPriced.set(ticker, { value: result, at: Date.now() });
     return result;

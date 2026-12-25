@@ -14,6 +14,7 @@ import { MutualFundImportModule } from './imports/mutual-funds/mutual-fund-impor
 import { UniversalImportModule } from './imports/universal/universal-import.module';
 import { TransactionsModule } from './transactions/transactions.module';
 import { DashboardModule } from './dashboard/dashboard.module';
+import { PortfolioSummaryModule } from './portfolio-summary/portfolio-summary.module';
 import { ResearchModule } from './research/research.module';
 import { WatchlistModule } from './watchlist/watchlist.module';
 import { MarketModule } from './market/market.module';
@@ -52,6 +53,8 @@ import { ImpersonationInterceptor } from './auth/impersonation';
     UniversalImportModule,
     TransactionsModule,
     DashboardModule,
+    // The one Total AUM every screen reads. See portfolio-valuation.ts.
+    PortfolioSummaryModule,
     ResearchModule,
     WatchlistModule,
     MarketModule,

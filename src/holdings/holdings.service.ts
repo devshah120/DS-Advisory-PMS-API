@@ -323,7 +323,11 @@ export class HoldingsService {
       // on another manager's rows, which the save did not mirror onto.
       const named = m?.isManualOverride ? { company: m.company, sector: m.sector, industry: m.industry } : {};
       const livePrice = quotes.get(bookKey(h.ticker, bookOf(h)));
-      if (livePrice == null) return { ...h, ...named, ...flags };
+      // No live quote: the stored price times the quantity held NOW, as every
+      // other screen values it. The stored marketValue can predate either.
+      if (livePrice == null) {
+        return { ...h, ...named, ...flags, ...derive(h.quantity, h.averageCost, h.currentPrice) };
+      }
       return {
         ...h,
         ...named,

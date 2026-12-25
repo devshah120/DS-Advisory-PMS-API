@@ -153,8 +153,9 @@ export function moneyFormatter(currency: string): (n: number) => string {
   const prefix = currencyPrefix(currency);
   return (n: number) => {
     // Parentheses for negatives, the accounting convention the workbooks use.
+    // Judged on the rounded amount: 30 cents down is 0, not (0).
     const body = `${prefix}${nf.format(Math.abs(n))}`;
-    return n < 0 ? `(${body})` : body;
+    return Math.round(n) < 0 ? `(${body})` : body;
   };
 }
 
@@ -179,7 +180,14 @@ export function currencyPrefix(currency: string): string {
   return `${currency} `;
 }
 
-export const pct = (v: number, dp = 2) => `${(v * 100).toFixed(dp)}%`;
+/** A figure that prints as zero, as zero: never "-0.00". */
+const clampZero = (v: number, dp: number) => (Math.abs(v) < 0.5 / 10 ** dp ? 0 : v);
+
+/** A fraction as a percentage. */
+export const pct = (v: number, dp = 2) => `${clampZero(v * 100, dp).toFixed(dp)}%`;
+
+/** The same with a plus on a gain. */
+export const signedPct = (v: number, dp = 2) => `${clampZero(v * 100, dp) > 0 ? '+' : ''}${pct(v, dp)}`;
 
 export const fmtDate = (d: Date | string) =>
   new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });

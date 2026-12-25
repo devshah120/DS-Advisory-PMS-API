@@ -13,6 +13,9 @@ interface GenerateBody {
   subjectType: ReviewSubjectKind;
   subjectId: string;
   periodCode: string;
+  /** The range, as YYYY-MM-DD, when periodCode is CUSTOM. */
+  from?: string;
+  to?: string;
   regenerate?: boolean;
 }
 
@@ -44,6 +47,7 @@ export class ReviewPackController {
       body.periodCode,
       req.user,
       body.regenerate ?? false,
+      { from: body.from, to: body.to },
     );
   }
 

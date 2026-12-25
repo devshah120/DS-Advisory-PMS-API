@@ -5,8 +5,7 @@ import { ReviewPack } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { PortfolioHistoryService } from '../portfolio-reconstruction/portfolio-history.service';
 import { ReviewPackAnalysisService } from './review-pack-analysis.service';
-import { resolvePeriod } from '../portfolio-reconstruction/periods';
-import { Market, parseMarket } from '../common/market-scope';
+import { storedPackPeriod } from './pack-period';
 import { Actor } from '../common/ownership-scope';
 import {
   CONTENT_W,
@@ -29,6 +28,7 @@ import {
   newDoc,
   PAGE_W,
   pct,
+  signedPct,
   stampPageNumbers,
   STONE,
   SUCCESS,
@@ -60,7 +60,7 @@ export class ReviewPackPdfService {
   async build(pack: ReviewPack): Promise<Buffer> {
     const actor: Actor = { id: pack.ownerId ?? 'system', role: 'SUPER_ADMIN' };
     const subjectType = pack.subjectType === 'FAMILY' ? 'family' : 'client';
-    const resolved = resolvePeriod(pack.periodCode, { market: pack.market as Market });
+    const resolved = storedPackPeriod(pack);
 
     // Re-derive the position-level detail (holdings table, allocation) the
     // same way the analysis that produced this pack's numbers did — never a
@@ -134,7 +134,7 @@ export class ReviewPackPdfService {
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(24);
       doc.setTextColor(...(a.portfolioReturnPct >= 0 ? NAVY : DANGER));
-      doc.text(`${a.portfolioReturnPct > 0 ? '+' : ''}${(a.portfolioReturnPct * 100).toFixed(2)}%`, MARGIN + 12, y + 44);
+      doc.text(signedPct(a.portfolioReturnPct), MARGIN + 12, y + 44);
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(7);
       doc.setTextColor(...GREY);
@@ -161,14 +161,14 @@ export class ReviewPackPdfService {
     cell(
       1,
       'Benchmark',
-      a.benchmarkReturnPct === null ? '—' : `${a.benchmarkReturnPct > 0 ? '+' : ''}${(a.benchmarkReturnPct * 100).toFixed(2)}%`,
+      a.benchmarkReturnPct === null ? '—' : signedPct(a.benchmarkReturnPct),
       a.benchmarkName ?? 'No benchmark configured',
     );
 
     cell(
       2,
       'Difference',
-      a.differencePct === null ? '—' : `${a.differencePct > 0 ? '+' : ''}${(a.differencePct * 100).toFixed(2)}%`,
+      a.differencePct === null ? '—' : signedPct(a.differencePct),
       a.differencePct === null ? 'Needs both figures above' : a.differencePct >= 0 ? 'Ahead of the benchmark' : 'Behind the benchmark',
       a.differencePct === null ? undefined : a.differencePct >= 0 ? SUCCESS : DANGER,
     );
@@ -278,8 +278,8 @@ export class ReviewPackPdfService {
     let cursor = drawSectionTitle(doc, 'Key Contributors & Detractors', y, 100);
 
     const rows = [
-      ...a.topContributors.map((c) => [c.symbol, `+${(c.portfolioContributionPct * 100).toFixed(2)}%`, money(c.pnlContribution)]),
-      ...a.topDetractors.map((c) => [c.symbol, `${(c.portfolioContributionPct * 100).toFixed(2)}%`, money(c.pnlContribution)]),
+      ...a.topContributors.map((c) => [c.symbol, signedPct(c.portfolioContributionPct), money(c.pnlContribution)]),
+      ...a.topDetractors.map((c) => [c.symbol, signedPct(c.portfolioContributionPct), money(c.pnlContribution)]),
     ];
 
     autoTable(doc, {

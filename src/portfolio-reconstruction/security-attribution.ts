@@ -43,14 +43,39 @@ import { positionWindowReturn } from '../watchlist/client-portfolio-watchlist.se
  * time-weighted share of the capital at work over the window. Period Return is
  * the position's money-weighted return over the span it was held, the same
  * figure the client watchlist shows (`positionWindowReturn`).
+ *
+ * ── Bridge ────────────────────────────────────────────────────────────────
+ * The same Net Gain split by where it came from instead of by security:
+ *
+ *     Net Gain = Change in Unrealized P&L + Realized P&L + Income − Fees
+ *                + Adjustments
+ *
+ * Realized P&L is sale proceeds less the average cost of what was sold, read
+ * off each symbol's cost at the two valuations. A cost that moved with nothing
+ * sold (a basis corrected between two snapshots) is an adjustment, not a
+ * realized gain.
  */
 
 /** Types counted as income received rather than as a sale. */
 const INCOME_TYPES = new Set(['DIVIDEND', 'SPECIAL_DIVIDEND']);
 
+/** Types that give up shares for cash, and so realize a gain or a loss. */
+const DISPOSAL_TYPES = new Set(['SELL', 'DELISTING_SETTLEMENT', 'CASH_IN_LIEU']);
+
+/** Types that carry cost from one symbol to another with no money changing hands. */
+const COST_TRANSFER_TYPES = new Set([
+  'DEMERGER_COST_ADJUSTMENT',
+  'DEMERGER_ALLOTMENT',
+  'TICKER_CHANGE',
+  'MERGER',
+  'ACQUISITION',
+]);
+
 export interface AttributionPosition {
   ticker: string;
   marketValue: number;
+  /** Total cost. The bridge is withheld when any position lacks it. */
+  costBasisTotal?: number;
   sector?: string | null;
 }
 
@@ -95,6 +120,21 @@ export interface SecurityAttributionRow {
   status: 'held' | 'bought' | 'sold';
 }
 
+/** The window's Net Gain by source. The parts add up to `netGain` exactly. */
+export interface GainBridge {
+  /** Unrealized P&L at the close less unrealized P&L at the open. */
+  unrealizedChange: number;
+  /** Sale proceeds less the average cost of the shares sold. */
+  realized: number;
+  /** Dividends received. */
+  income: number;
+  /** Fees and charges, as a positive amount. */
+  fees: number;
+  /** What the four above leave: cost restated between the two valuations. */
+  adjustments: number;
+  netGain: number;
+}
+
 export interface SecurityAttribution {
   from: Date;
   to: Date;
@@ -109,6 +149,8 @@ export interface SecurityAttribution {
   unattributedGain: number;
   /** portfolioGain − securitiesGain − unattributedGain. Zero when the books tie. */
   residual: number;
+  /** portfolioGain by source. Null when a valuation carries no cost. */
+  bridge: GainBridge | null;
   /** portfolioGain ÷ capitalBase: the sum of every contribution. */
   totalContribution: number | null;
   /** Every security that touched the window, by gain, highest first. */
@@ -190,6 +232,12 @@ export function attributeSecurities(input: {
   const bookFlows: CashFlow[] = [];
   const unattributedFlows: CashFlow[] = [];
 
+  let costed = true;
+  let unrealizedChange = 0;
+  let realized = 0;
+  let income = 0;
+  let fees = 0;
+
   for (const account of accounts) {
     bookOpening += account.openingHoldingsValue;
     bookClosing += account.closingHoldingsValue;
@@ -216,6 +264,23 @@ export function attributeSecurities(input: {
       }
     }
 
+    // A late entrant arrives at its closing value, so its holdings add no gain.
+    const costChange = new Map<string, number>();
+    const restate = (positions: ReadonlyArray<AttributionPosition>, sign: 1 | -1) => {
+      for (const p of positions) {
+        if (p.costBasisTotal === undefined) {
+          costed = false;
+          continue;
+        }
+        unrealizedChange += sign * (p.marketValue - p.costBasisTotal);
+        costChange.set(p.ticker, (costChange.get(p.ticker) ?? 0) + sign * p.costBasisTotal);
+      }
+    };
+    if (!late) {
+      restate(account.closing, 1);
+      restate(account.opening, -1);
+    }
+
     const byTicker = new Map<string | null, AttributionLedgerRow[]>();
     for (const r of account.ledger) {
       const key = r.ticker || null;
@@ -224,23 +289,41 @@ export function attributeSecurities(input: {
       byTicker.set(key, list);
     }
 
+    // Cost only balances across all the symbols a scheme touched, so they are read together.
+    const schemes = { sold: false, gain: 0 };
+
     for (const [ticker, rows] of byTicker) {
       const flows = windowFlows(rows, account.isHouseBaseline);
       bookFlows.push(...flows);
+      const inWindow = rowsBetweenValuations(rows, to, openedThrough, closedThrough);
+      const paid = (match: (type: string) => boolean) =>
+        inWindow.filter((r) => match(r.type)).reduce((s, r) => s + Math.abs(r.amount), 0);
+      const received = paid((type) => INCOME_TYPES.has(type));
+      const charged = paid((type) => type === 'FEES');
+      income += received;
+      fees += charged;
       if (ticker === null) {
         unattributedFlows.push(...flows);
         continue;
       }
-      const inWindow = rowsBetweenValuations(rows, to, openedThrough, closedThrough);
       if (inWindow.length === 0 && !bySymbol.has(ticker)) continue;
+
+      // Sales less purchases, plus the change in cost: proceeds less the cost of what was sold.
+      const soldGain = sumAmounts(flows) - received + charged + (costChange.get(ticker) ?? 0);
+      const sold = inWindow.some((r) => DISPOSAL_TYPES.has(r.type));
+      if (inWindow.some((r) => COST_TRANSFER_TYPES.has(r.type))) {
+        schemes.gain += soldGain;
+        schemes.sold ||= sold;
+      } else if (sold) {
+        realized += soldGain;
+      }
 
       const a = acc(ticker);
       a.flows.push(...flows);
-      a.income += inWindow
-        .filter((r) => INCOME_TYPES.has(r.type))
-        .reduce((s, r) => s + Math.abs(r.amount), 0);
+      a.income += received;
       if (!late) a.ledgers.push({ rows, isHouseBaseline: account.isHouseBaseline });
     }
+    if (schemes.sold) realized += schemes.gain;
   }
 
   if (bookOpening <= 0) {
@@ -305,6 +388,16 @@ export function attributeSecurities(input: {
     securitiesGain,
     unattributedGain,
     residual: portfolioGain - securitiesGain - unattributedGain,
+    bridge: costed
+      ? {
+          unrealizedChange,
+          realized,
+          income,
+          fees,
+          adjustments: portfolioGain - unrealizedChange - realized - income + fees,
+          netGain: portfolioGain,
+        }
+      : null,
     totalContribution: capitalBase !== null ? portfolioGain / capitalBase : null,
     rows: material,
     top: material.filter((r) => r.gain > 0).slice(0, limit),

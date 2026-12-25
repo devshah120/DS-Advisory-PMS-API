@@ -1,8 +1,10 @@
-import { livePriceInBook, nativeCurrency, spotRate } from '../market/book-price';
+import { nativeCurrency, spotRate } from '../market/book-price';
+import { livePrices, priceOf, valueBook } from '../portfolio-summary/portfolio-valuation';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { MarketService, DailyClose, DayChange } from '../market/market.service';
 import { HouseService } from '../analytics/services/house.service';
+import { ClientYtd, PerformanceInsightsService } from '../portfolio-reconstruction/performance-insights.service';
 import {
   DEFAULT_MARKET,
   MARKETS,
@@ -65,6 +67,7 @@ export class DashboardService {
     private prisma: PrismaService,
     private market: MarketService,
     private house: HouseService,
+    private insights: PerformanceInsightsService,
   ) {}
 
   /**
@@ -86,34 +89,29 @@ export class DashboardService {
     // cash reach it through the client relation, exactly as `market` does —
     // there is no owner column on Holding to keep in step.
     const ownScope = actor ? clientWhere(actor) : {};
-    const [clients, stored, exposure, cashAgg] = await Promise.all([
+    const [clients, stored, exposure] = await Promise.all([
       this.prisma.client.findMany({
         where: { ...ownScope, market },
-        select: { id: true, name: true },
+        // Idle cash is read straight off the client records, so a balance
+        // counts once regardless of how many positions the client holds.
+        select: { id: true, name: true, cashBalance: true },
       }),
       this.prisma.holding.findMany({
         where: { client: { ...ownScope, market } },
       }),
       this.house.exposure(market, actor),
-      // House-wide idle cash: summed straight off the client records, so a
-      // client's balance is counted once regardless of how many positions they
-      // hold. This is buying power available for deployment, not deployed capital.
-      this.prisma.client.aggregate({
-        where: { ...ownScope, market },
-        _sum: { cashBalance: true },
-      }),
     ]);
 
     // Closed lots keep their row for the realized P&L they booked, but they are
     // not positions: counting them would inflate numHoldings and let a
     // sold-out name sit in top holdings at $0.
     const open = stored.filter((h) => Math.abs(h.quantity) > 1e-9);
-    const holdings = await this.withLiveMarketValue(open, currencyForMarket(market));
-    const holdingsValue = holdings.reduce((sum, h) => sum + h.marketValue, 0);
-    const totalCash = cashAgg._sum.cashBalance ?? 0;
-    // AUM is everything under management: securities AND the cash beside them.
-    // Every weight on the dashboard divides by it, as the house exposure does.
-    const totalAUM = holdingsValue + totalCash;
+    const live = await livePrices(this.market, open.map((h) => h.ticker), currencyForMarket(market));
+    const holdings = open.map((h) => ({ ...h, marketValue: h.quantity * priceOf(h, live) }));
+    // The same valuation the Holdings page, the Clients list and
+    // /portfolio/summary make. AUM is securities AND the cash beside them, and
+    // every weight on the dashboard divides by it, as the house exposure does.
+    const { investedMarketValue: holdingsValue, cash: totalCash, totalAum: totalAUM } = valueBook(clients, open, live);
     const dayChanges = await this.dayChangesForTickers(holdings.map((h) => h.ticker), currencyForMarket(market));
     const movers = this.dailyMovers(holdings, dayChanges);
 
@@ -152,35 +150,13 @@ export class DashboardService {
     };
   }
 
-  /**
-   * Recomputes marketValue from a live quote per distinct ticker, so AUM and
-   * top-holdings match what the holdings page now shows instead of the
-   * DB's last-saved price. A ticker whose live quote fails to resolve keeps
-   * its stored marketValue rather than dropping out of the total.
-   */
-  private async withLiveMarketValue<T extends { ticker: string; quantity: number; marketValue: number }>(
-    holdings: T[],
-    book: string,
-  ): Promise<T[]> {
-    const tickers = [...new Set(holdings.map((h) => h.ticker))];
-    const quotes = new Map<string, number>();
-
-    await Promise.all(
-      tickers.map(async (ticker) => {
-        try {
-          const price = await livePriceInBook(this.market, ticker, book);
-          if (price !== undefined) quotes.set(ticker, price);
-        } catch {
-          // Keep the stored marketValue for this ticker.
-        }
-      }),
-    );
-
-    return holdings.map((h) => {
-      const livePrice = quotes.get(h.ticker);
-      if (livePrice == null) return h;
-      return { ...h, marketValue: h.quantity * livePrice };
+  /** Year to date for every client in the caller's book, on that book's calendar. */
+  async clientYtd(market: Market, actor: Actor): Promise<ClientYtd[]> {
+    const clients = await this.prisma.client.findMany({
+      where: { ...clientWhere(actor), market },
+      select: { id: true, inceptionDate: true },
     });
+    return this.insights.clientsYtd(clients, market);
   }
 
   /** Combines one ticker's positions across every client into a single ranked row. */

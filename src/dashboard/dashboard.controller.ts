@@ -20,6 +20,13 @@ export class DashboardController {
     return this.dashboardService.getOverview(parseMarket(market), req.user);
   }
 
+  // Apart from the overview because each client is a valuation of its own: the
+  // page draws from the overview and this column fills in after it.
+  @Get('client-ytd')
+  getClientYtd(@Req() req: AuthedRequest, @Query('market') market?: string) {
+    return this.dashboardService.clientYtd(parseMarket(market), req.user);
+  }
+
   // Deliberately unscoped: this returns index/commodity quotes (Nifty, S&P,
   // gold) for the selected book. It touches no client data, so there is nothing
   // to scope — and passing an actor would imply otherwise to a future reader.

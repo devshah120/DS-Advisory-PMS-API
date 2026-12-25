@@ -31,6 +31,8 @@ import {
   solveWindow,
 } from './currency-attribution';
 import { householdFlows } from '../portfolio-reconstruction/family-performance.service';
+import { loadAccountFunding, loadSubjectInception } from '../portfolio-reconstruction/account-funding';
+import { earliestFunding } from '../analytics/calculators/ledger-integrity';
 
 /**
  * The Global Consolidated view: both books, in one base currency.
@@ -445,12 +447,12 @@ export class ConsolidatedService {
   /** The periods the subject can be measured over, on the base currency's calendar. */
   async periods(base: BaseCurrency, ref: SubjectRef, actor: Actor) {
     const subject = await this.resolveSubject(ref, actor);
-    return availablePeriods(new Date(), baseMarketFor(base), earliestInception(subject.clients));
+    return availablePeriods(new Date(), baseMarketFor(base), (await loadSubjectInception(this.prisma, subject.clients)).floor);
   }
 
   /** The subject's own start, for resolvePeriod's inception clamp. */
   async inceptionFor(ref: SubjectRef, actor: Actor): Promise<Date | undefined> {
-    return earliestInception((await this.resolveSubject(ref, actor)).clients);
+    return (await loadSubjectInception(this.prisma, (await this.resolveSubject(ref, actor)).clients)).floor;
   }
 
   /**
@@ -485,8 +487,9 @@ export class ConsolidatedService {
     }
 
     // Each account in its own currency, by the household engine's own measure.
+    const funding = await loadAccountFunding(this.prisma, subject.clients.map((c) => c.id), scope);
     const measured = await Promise.all(
-      subject.clients.map((c) => this.familyPerformance.measureAccount(c, from, to, scope)),
+      subject.clients.map((c) => this.familyPerformance.measureAccount(c, from, to, scope, funding.get(c.id))),
     );
     const accounts: ConsolidatedAccount[] = measured.map((m) => ({
       ...m,
@@ -534,6 +537,7 @@ export class ConsolidatedService {
         householdFlows(own, ownEntrants, from, to, sumOf(own, 'openingValue'), sumOf(own, 'closingValue')),
         from,
         to,
+        own,
       );
       const spotFlows = householdFlows(
         ownSpot,
@@ -543,7 +547,7 @@ export class ConsolidatedService {
         sumOf(ownSpot, 'openingValue'),
         sumOf(ownSpot, 'closingValue'),
       );
-      const inBase = solveWindow(spotFlows, from, to);
+      const inBase = solveWindow(spotFlows, from, to, ownSpot);
       const netFlowsBase = spotFlows.slice(1, -1).reduce((s, f) => s - f.amount, 0);
       return {
         market,
@@ -586,6 +590,9 @@ export class ConsolidatedService {
       netFlows: attribution.netFlows,
       returnPct: total.returnPct,
       annualizedReturnPct: total.annualizedReturnPct,
+      xirrGap: total.gap,
+      xirrNote: total.note,
+      fundedOn: earliestFunding(accounts.map((a) => a.funded ?? null))?.fundedOn ?? null,
       returnReason:
         total.reason ?? (subject.clients.length ? undefined : 'There are no accounts to consolidate.'),
       simpleReturnPct:
@@ -647,11 +654,6 @@ function asSubjectClient(c: {
     inceptionDate: c.inceptionDate,
     cashBalance: c.cashBalance,
   };
-}
-
-function earliestInception(clients: SubjectClient[]): Date | undefined {
-  if (!clients.length) return undefined;
-  return new Date(Math.min(...clients.map((c) => c.inceptionDate.getTime())));
 }
 
 /**

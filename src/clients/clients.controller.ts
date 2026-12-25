@@ -64,6 +64,12 @@ export class ClientsController {
     );
   }
 
+  /** Names and accounts only, unpaged: for a picker, which must not wait on live prices. */
+  @Get('roster')
+  roster(@Req() req: AuthedRequest, @Query('market') market?: string) {
+    return this.clientsService.roster(req.user, market ? parseMarket(market) : undefined);
+  }
+
   @Get('count')
   count(@Req() req: AuthedRequest) {
     return this.clientsService.count(req.user);

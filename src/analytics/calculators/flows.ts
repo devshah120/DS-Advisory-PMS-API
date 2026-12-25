@@ -310,6 +310,11 @@ export function compareLedgerRows(
  *
  * `averageCost` is the pre-baseline purchase cost per share — the fallback
  * unit price when no 30-June close exists.
+ *
+ * `baselineCost` names the positions the client's stored 30-June baseline
+ * holds. They were held on 30-June whether or not a ledger row says so, and
+ * leaving one out puts its value in today's total with no money having paid
+ * for it. Holdings loaded without trades exist only here.
  */
 export function jun30Quantities<T extends RebaseLedgerEntry>(
   ledger: T[],
@@ -317,8 +322,10 @@ export function jun30Quantities<T extends RebaseLedgerEntry>(
   currentQuantity: ReadonlyMap<string, number>,
   /** True for a bulk-import client. See `isBulkImportClient`. */
   isHouseBaseline = true,
+  /** ticker → average cost, for every position in the stored 30-June baseline. */
+  baselineCost: ReadonlyMap<string, number> = new Map(),
 ): Map<string, { quantity: number; averageCost: number }> {
-  const heldBefore = new Set<string>();
+  const heldBefore = new Set<string>(baselineCost.keys());
   const preCost = new Map<string, { quantity: number; cost: number }>();
   const addedSince = new Map<string, number>();
 
@@ -346,7 +353,10 @@ export function jun30Quantities<T extends RebaseLedgerEntry>(
     if (quantity <= 0) continue;
 
     const c = preCost.get(ticker);
-    out.set(ticker, { quantity, averageCost: c && c.quantity > 0 ? c.cost / c.quantity : 0 });
+    out.set(ticker, {
+      quantity,
+      averageCost: c && c.quantity > 0 ? c.cost / c.quantity : baselineCost.get(ticker) ?? 0,
+    });
   }
   return out;
 }
@@ -435,8 +445,10 @@ export function rebaseLedgerToJun30<T extends RebaseLedgerEntry>(
    * The rebase itself applies to every client either way.
    */
   isHouseBaseline = true,
+  /** See `jun30Quantities`. */
+  baselineCost: ReadonlyMap<string, number> = new Map(),
 ): LedgerEntry[] {
-  const jun30 = jun30Quantities(ledger, currentQuantity, isHouseBaseline);
+  const jun30 = jun30Quantities(ledger, currentQuantity, isHouseBaseline, baselineCost);
 
   const synthetic: LedgerEntry[] = [...jun30.entries()].map(([ticker, pos]) => {
     const unit = jun30Close.get(ticker) ?? pos.averageCost;

@@ -17,6 +17,7 @@ import { PrismaService } from '../common/prisma/prisma.service';
 import { Actor, assertOwns } from '../common/ownership-scope';
 import { parseAssetScope } from '../common/asset-class';
 import { SecurityNamesService } from './security-names.service';
+import { loadSubjectInception } from './account-funding';
 
 import { homeBookMembers } from '../common/family-book';
 type AuthedRequest = { user: Actor };
@@ -60,10 +61,10 @@ export class FamilyPerformanceController {
   }
 
   /**
-   * The household's own start date: the EARLIEST `inceptionDate` among its
-   * members, since the family is measured as one account and that account's
+   * The household's own start date: the day the FIRST of its members was
+   * funded, since the family is measured as one account and that account's
    * money-weighted flows (see FamilyPerformanceService) cannot predate its
-   * first member's own start. A family with no members yet has no floor of
+   * first member's own money. A family with no members yet has no floor of
    * its own — `undefined` leaves `effectiveInception` at the house date, which
    * is moot anyway because `emptyHousehold` short-circuits before any window
    * math runs.
@@ -71,12 +72,11 @@ export class FamilyPerformanceController {
   private async householdInceptionFor(familyId: string): Promise<Date | undefined> {
     const family = await this.prisma.family.findUnique({
       where: { id: familyId },
-      select: { market: true, clients: { select: { inceptionDate: true, market: true } } },
+      select: { market: true, clients: { select: { id: true, inceptionDate: true, market: true } } },
     });
     // The home-book members the sheet measures (common/family-book.ts).
-    const dates = family ? homeBookMembers(family, family.clients).map((c) => c.inceptionDate) : [];
-    if (dates.length === 0) return undefined;
-    return new Date(Math.min(...dates.map((d) => d.getTime())));
+    const members = family ? homeBookMembers(family, family.clients) : [];
+    return (await loadSubjectInception(this.prisma, members)).floor;
   }
 
   /**

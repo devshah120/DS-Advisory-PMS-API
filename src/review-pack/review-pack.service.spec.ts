@@ -61,8 +61,16 @@ function build(opts: { primaryProviderName?: string; primaryThrows?: boolean; pr
       create: jest.fn().mockResolvedValue({}),
     },
     client: {
-      findUnique: jest.fn().mockResolvedValue({ id: 'c1', ownerId: null, market: 'INDIA' }),
+      findUnique: jest.fn().mockResolvedValue({
+        id: 'c1',
+        ownerId: null,
+        market: 'INDIA',
+        inceptionDate: new Date('2026-01-01T00:00:00.000Z'),
+      }),
     },
+    transaction: { findMany: jest.fn().mockResolvedValue([]) },
+    holding: { findMany: jest.fn().mockResolvedValue([]) },
+    portfolioBaseline: { findMany: jest.fn().mockResolvedValue([]) },
     family: {
       findUnique: jest.fn(),
     },
@@ -193,6 +201,25 @@ describe('ReviewPackService', () => {
 
     expect(pack.id).toBe('rp1');
     expect(primary.generateCommentary).not.toHaveBeenCalled();
+  });
+
+  it('files a custom range under its own dates, so two ranges are two packs', async () => {
+    const { service, prisma } = build({ primaryThrows: true });
+    const range = { from: '2026-07-01', to: '2026-09-15' };
+    await service.generate('client', 'c1', 'CUSTOM', SUPER_ADMIN, false, range);
+
+    const { data } = (prisma.reviewPack.create as jest.Mock).mock.calls[0][0];
+    expect(data.periodCode).toBe('CUSTOM@2026-07-01..2026-09-15');
+    expect(data.periodStart).toEqual(new Date('2026-07-01T00:00:00.000Z'));
+    expect(data.periodEnd).toEqual(new Date('2026-09-15T00:00:00.000Z'));
+  });
+
+  it('refuses a custom pack with no start date or an unreadable one', async () => {
+    const { service } = build({ primaryThrows: true });
+    await expect(service.generate('client', 'c1', 'CUSTOM', SUPER_ADMIN)).rejects.toThrow(/needs/);
+    await expect(
+      service.generate('client', 'c1', 'CUSTOM', SUPER_ADMIN, false, { from: '15/09/2026' }),
+    ).rejects.toThrow(/Invalid date/);
   });
 
   it('regenerates (bypassing the cache) when regenerate=true', async () => {

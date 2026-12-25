@@ -24,6 +24,10 @@ import {
 } from './security-attribution';
 
 import { homeBookMembers } from '../common/family-book';
+import { FundedInception, earliestFunding } from '../analytics/calculators/ledger-integrity';
+import { AccountFunding, loadAccountFunding } from './account-funding';
+import { quoteWindowEnd } from '../market/market.service';
+
 /**
  * One column of the multi-period matrix. Carries the raw engine figures, not a
  * pre-chosen basis: the frontend passes each column through `returnBasis()`,
@@ -46,6 +50,8 @@ export interface MatrixColumn {
   netFlows: number;
   returnPct: number | null;
   annualizedReturnPct: number | null;
+  /** Why there is no XIRR p.a., in words (see PeriodReturn.xirrGap). */
+  xirrNote?: string | null;
   returnReason?: string;
   benchmark: { code: string; name: string; xirr: number | null; interim: number | null } | null;
   alpha: number | null;
@@ -57,7 +63,22 @@ export interface PerformanceMatrix {
   market: Market;
   /** The index every column is measured against (the sheet's comparison, else the subject's own). */
   benchmark: { code: string; name: string } | null;
+  /** The day the money arrived; every "—" is a horizon that opens before it. */
+  fundedOn: Date | null;
   columns: MatrixColumn[];
+}
+
+/** One client's year to date on its own book's calendar. */
+export interface ClientYtd {
+  clientId: string;
+  /** "YTD" on the US book, "FYTD" on the Indian one. */
+  label: string;
+  /** Period money-weighted return (fraction), or null with `reason`. */
+  returnPct: number | null;
+  from: Date | null;
+  /** Measured from the house's 30-June baseline because the year opened before it. */
+  clampedToInception: boolean;
+  reason?: string;
 }
 
 type WindowFigures = Pick<
@@ -68,6 +89,7 @@ type WindowFigures = Pick<
   | 'netFlows'
   | 'returnPct'
   | 'annualizedReturnPct'
+  | 'xirrNote'
   | 'returnReason'
   | 'benchmark'
   | 'alpha'
@@ -103,12 +125,14 @@ export class PerformanceInsightsService {
     clientId: string,
     asOf: Date,
     market: Market,
-    clientInception: Date | undefined,
+    /** The mandate's typed start: the floor only while the account holds nothing. */
+    mandateInception: Date | undefined,
     benchmark?: string,
     scope: AssetScope = 'ALL',
   ): Promise<PerformanceMatrix> {
-    return this.matrix(asOf, market, clientInception, (w) =>
-      this.performanceBaseline.periodReturn(clientId, w, benchmark, scope),
+    const funding = (await loadAccountFunding(this.prisma, [clientId], scope)).get(clientId)!;
+    return this.matrix(asOf, market, mandateInception, funding.inception, (w) =>
+      this.performanceBaseline.periodReturn(clientId, w, benchmark, scope, funding),
     );
   }
 
@@ -121,19 +145,37 @@ export class PerformanceInsightsService {
     benchmark?: string,
     scope: AssetScope = 'ALL',
   ): Promise<PerformanceMatrix> {
-    return this.matrix(asOf, market, householdInception, (w) =>
-      this.familyPerformance.periodReturn(familyId, w, actor, benchmark, scope),
+    const family = await this.prisma.family.findUnique({
+      where: { id: familyId },
+      select: { id: true, ownerId: true, market: true, clients: { select: { id: true, market: true } } },
+    });
+    assertOwns(actor, family, 'Family');
+    if (!family) throw new NotFoundException(`Family ${familyId} not found`);
+    const funding = await loadAccountFunding(
+      this.prisma,
+      homeBookMembers(family, family.clients).map((c) => c.id),
+      scope,
+    );
+    const funded = earliestFunding([...funding.values()].map((f) => f.inception));
+    return this.matrix(asOf, market, householdInception, funded, (w) =>
+      this.familyPerformance.periodReturn(familyId, w, actor, benchmark, scope, funding),
     );
   }
 
   private async matrix(
     asOf: Date,
     market: Market,
-    inception: Date | undefined,
+    mandateInception: Date | undefined,
+    funded: FundedInception | null,
     measure: (w: ResolvedPeriod) => Promise<PeriodReturn | FamilyPeriodReturn>,
   ): Promise<PerformanceMatrix> {
     const today = new Date();
-    const windows = matrixWindows(asOf > today ? today : asOf, market, inception);
+    const windows = matrixWindows(
+      asOf > today ? today : asOf,
+      market,
+      funded?.floor ?? mandateInception,
+      funded?.fundedOn,
+    );
 
     // FYTD and since inception often resolve to the same window; measure each once.
     const cache = new Map<string, Promise<WindowFigures>>();
@@ -174,6 +216,7 @@ export class PerformanceInsightsService {
             netFlows: r.netFlows,
             returnPct: r.returnPct,
             annualizedReturnPct: r.annualizedReturnPct,
+            xirrNote: r.xirrNote,
             returnReason: r.returnReason,
             benchmark: r.benchmark
               ? {
@@ -200,8 +243,73 @@ export class PerformanceInsightsService {
       benchmark: withBenchmark?.benchmark
         ? { code: withBenchmark.benchmark.code, name: withBenchmark.benchmark.name }
         : null,
+      fundedOn: funded?.fundedOn ?? null,
       columns,
     };
+  }
+
+  /**
+   * The matrix's year-to-date column alone, for a list of clients. Same window,
+   * same engine, same reason when there is none, so the Dashboard's YTD and the
+   * Performance page's cannot differ.
+   *
+   * Each account is two valuations and an index, so a few run at a time, and a
+   * figure is reused for as long as the quotes behind it are.
+   */
+  async clientsYtd(clients: ReadonlyArray<{ id: string; inceptionDate: Date }>, market: Market): Promise<ClientYtd[]> {
+    const now = Date.now();
+    const due = clients.filter((c) => (this.ytdCache.get(c.id)?.expires ?? 0) <= now);
+    if (due.length) {
+      const funding = await loadAccountFunding(this.prisma, due.map((c) => c.id));
+      const queue = [...due];
+      const worker = async () => {
+        for (let c = queue.shift(); c; c = queue.shift()) {
+          const value = await this.clientYtd(c, market, funding.get(c.id)!);
+          this.ytdCache.set(c.id, { value, expires: quoteWindowEnd() });
+        }
+      };
+      await Promise.all(Array.from({ length: 4 }, worker));
+    }
+    return clients.map((c) => this.ytdCache.get(c.id)!.value);
+  }
+
+  private ytdCache = new Map<string, { value: ClientYtd; expires: number }>();
+
+  private async clientYtd(
+    client: { id: string; inceptionDate: Date },
+    market: Market,
+    funding: AccountFunding,
+  ): Promise<ClientYtd> {
+    const w = matrixWindows(
+      new Date(),
+      market,
+      funding.inception?.floor ?? client.inceptionDate,
+      funding.inception?.fundedOn,
+    ).find((x) => x.key === 'FYTD')!;
+    const none = (reason: string): ClientYtd => ({
+      clientId: client.id,
+      label: w.label,
+      returnPct: null,
+      from: null,
+      clampedToInception: false,
+      reason,
+    });
+    if (!w.resolved) return none(w.reason ?? 'Could not be measured');
+    if (!funding.inception) return none('Nothing has been invested yet.');
+    try {
+      const r = await this.performanceBaseline.periodReturn(client.id, w.resolved, undefined, 'ALL', funding);
+      return {
+        clientId: client.id,
+        label: w.label,
+        returnPct: r.returnPct,
+        from: w.resolved.from,
+        clampedToInception: w.resolved.clampedToInception,
+        reason: r.returnPct === null ? (r.returnReason ?? 'Could not be measured') : undefined,
+      };
+    } catch (e: any) {
+      // One account the engine cannot value must not blank the column.
+      return none(e?.message ?? 'Could not be measured');
+    }
   }
 
   /* ── Equity curve ───────────────────────────────────────────────────────── */
@@ -244,7 +352,10 @@ export class PerformanceInsightsService {
   private async equityCurve(
     members: Array<{ id: string; arrival?: { date: Date; value: number } }>,
     { from, to }: ResolvedPeriod,
-    headline: Pick<PeriodReturn, 'openingValue' | 'closingValue' | 'returnPct' | 'returnReason' | 'benchmark'>,
+    headline: Pick<
+      PeriodReturn,
+      'openingValue' | 'closingValue' | 'returnPct' | 'returnReason' | 'benchmark' | 'fundedOn'
+    >,
     scope: AssetScope,
   ): Promise<EquityCurve> {
     const bm = headline.benchmark;
@@ -331,6 +442,7 @@ export class PerformanceInsightsService {
         flowsThrough,
         indexLevel: index?.level ?? null,
         closing: { portfolio: headline.returnPct, benchmark: bm?.interim ?? null },
+        fundedOn: headline.fundedOn ?? undefined,
       }),
     };
   }

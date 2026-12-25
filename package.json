@@ -34,6 +34,7 @@
     "reconcile:ledger": "ts-node -T --project scripts/tsconfig.json scripts/reconcile-ledger.ts",
     "backfill:sector-classification": "ts-node -r tsconfig-paths/register src/analytics/scripts/backfill-sector-classification.ts",
     "backfill:security-master": "ts-node -r tsconfig-paths/register src/analytics/scripts/backfill-security-master.ts",
+    "fees:compare": "ts-node -r tsconfig-paths/register src/analytics/scripts/compare-locked-fees.ts",
     "zerodha:status": "ts-node -r tsconfig-paths/register src/broker/zerodha/status.cli.ts"
   },
   "dependencies": {

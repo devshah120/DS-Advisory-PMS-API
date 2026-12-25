@@ -16,7 +16,7 @@ interface MemberSpec {
   /**
    * The member's book at the START of the quarter — the base the fee prorates
    * from. Was a live holdings total before fees moved onto deployed capital;
-   * now it is what `valueAsOf(quarter start - 1 day)` resolves to.
+   * now it is the book on the day before the quarter opens.
    */
   marketValue: number;
   inceptionDate: Date;
@@ -42,6 +42,7 @@ function build(members: MemberSpec[], opts: { familyMarket?: string } = {}) {
     transaction: {
       findMany: jest.fn(async ({ where }: any) => byClient.get(where.clientId)?.ledger ?? []),
     },
+    portfolioBaseline: { findMany: jest.fn().mockResolvedValue([]) },
     family: {
       findUnique: jest.fn().mockResolvedValue({
         id: 'fam1',
@@ -75,11 +76,10 @@ function build(members: MemberSpec[], opts: { familyMarket?: string } = {}) {
    * service that resolves it.
    */
   const history = {
-    getSnapshot: jest.fn(async (clientId: string) => ({
-      totalValue: byClient.get(clientId)?.marketValue ?? 0,
-    })),
     getPortfolioAsOf: jest.fn(async (clientId: string) => ({
       portfolioValue: byClient.get(clientId)?.marketValue ?? 0,
+      cash: 0,
+      source: 'snapshot',
     })),
   } as unknown as PortfolioHistoryService;
 

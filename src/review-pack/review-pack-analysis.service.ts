@@ -113,7 +113,7 @@ export class ReviewPackAnalysisService {
     // page is measured on, so the return quoted here is the return that page
     // shows — never a re-derivation. See analytics/calculators/flows.ts.
     const { valuedWindowFlows, isBulkImportClient } = await import('../analytics/calculators/flows');
-    const { xirr } = await import('../analytics/calculators/xirr');
+    const { measureXirr } = await import('../analytics/calculators/measured-xirr');
     const [txns, clientRow, baseline] = await Promise.all([
       this.prisma.transaction.findMany({
         // No upper bound: valuedWindowFlows applies the valuation bounds.
@@ -156,12 +156,12 @@ export class ReviewPackAnalysisService {
       { date: resolved.to, amount: closePortfolio.holdingsValue },
     ];
 
-    const periodDays = Math.max(1, Math.round((resolved.to.getTime() - resolved.from.getTime()) / 86_400_000));
-    const solved = xirr(flows);
-    const annualized = solved.status === 'ok' ? solved.rate : null;
-    const portfolioReturnPct =
-      annualized !== null ? (1 + annualized) ** (periodDays / 365) - 1 : null;
-    const returnUnavailableReason = solved.status === 'no-solution' ? solved.reason : undefined;
+    // The helper the client's own sheet uses. Compounding over the whole window
+    // instead overstated the return of an account funded partway through it.
+    const measured = measureXirr(flows, resolved.to, { openedOn: resolved.from });
+    const portfolioReturnPct = measured.periodReturn;
+    const returnUnavailableReason =
+      measured.solverReason ?? (portfolioReturnPct === null ? measured.note ?? undefined : undefined);
 
     const benchmark = await this.benchmarkHistory.windowReturn(
       undefined,

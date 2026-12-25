@@ -62,7 +62,10 @@ function build(members: MemberSpec[]) {
     },
     portfolioBaseline: {
       findUnique: jest.fn().mockResolvedValue(null),
+      findMany: jest.fn().mockResolvedValue([]),
     },
+    // Nothing recorded as held, so no ledger gap to find: integrity has its own spec.
+    holding: { findMany: jest.fn().mockResolvedValue([]) },
   } as unknown as PrismaService;
 
   const history = {

@@ -7,7 +7,9 @@ const IN_LINE_THRESHOLD_PCT = 0.25;
 
 function pct(n: number | null, decimals = 1): string {
   if (n === null) return '—';
-  return `${(n * 100).toFixed(decimals)}%`;
+  // "-0.0%" in a client's letter reads as a loss that did not happen.
+  const shown = Math.abs(n * 100) < 0.5 / 10 ** decimals ? 0 : n * 100;
+  return `${shown.toFixed(decimals)}%`;
 }
 
 /**

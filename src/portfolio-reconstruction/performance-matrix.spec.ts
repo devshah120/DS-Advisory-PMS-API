@@ -60,4 +60,22 @@ describe('matrixWindows', () => {
     expect(w.find((x) => x.key === '3M')!.resolved).toBeNull();
     expect(iso(w.find((x) => x.key === 'SI')!.resolved?.from)).toBe('2026-10-10');
   });
+
+  it('blanks every horizon an account was not funded for, year to date included', () => {
+    // Money arrived 17-Dec; its history opens on the 16-Dec close.
+    const w = matrixWindows(day('2026-12-25'), 'US', day('2026-12-16'), day('2026-12-17'));
+    const byKey = Object.fromEntries(w.map((x) => [x.key, x]));
+    for (const key of ['1M', '3M', '6M', 'FYTD', '1Y', '3Y']) {
+      expect(byKey[key].resolved).toBeNull();
+      expect(byKey[key].reason).toMatch(/^Not funded at the start of this period: .* funded 17 Dec 2026\.$/);
+    }
+    expect(iso(byKey.SI.resolved?.from)).toBe('2026-12-16');
+  });
+
+  it('keeps the disclosed year to date for an account open since the 30-June baseline', () => {
+    const w = matrixWindows(day('2026-12-25'), 'US', day('2026-06-30'), day('2026-06-30'));
+    const ytd = w.find((x) => x.key === 'FYTD')!;
+    expect(ytd.resolved?.clampedToInception).toBe(true);
+    expect(iso(ytd.resolved?.from)).toBe('2026-06-30');
+  });
 });

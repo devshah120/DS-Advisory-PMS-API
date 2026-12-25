@@ -77,10 +77,33 @@ export interface ProratedFee {
   daysInQuarter: number;
 }
 
+/**
+ * The average capital a fee was charged on, per day billed: each segment's
+ * amount weighted by the days it was billed for. With it a row can be checked
+ * by hand, whatever moved during the quarter:
+ *
+ *     fee = average x (annual rate / 4) x (days billed / days in quarter)
+ *
+ * A row frozen before segments existed was billed on one value throughout, so
+ * that value is its average. Null when no day was billed.
+ */
+export function averageDailyBase(row: {
+  segments: ReadonlyArray<Pick<FeeSegment, 'amount' | 'days'>>;
+  daysBilled: number;
+  portfolioValue: number;
+}): number | null {
+  if (row.daysBilled <= 0) return null;
+  if (!row.segments.length) return row.portfolioValue;
+  return row.segments.reduce((s, x) => s + x.amount * x.days, 0) / row.daysBilled;
+}
+
 export interface ProrationInput {
   /** Portfolio value at the quarter's start, before any of this quarter's flows. */
   openingValue: number;
-  /** This quarter's ledger rows. Filtered and netted internally. */
+  /**
+   * This quarter's capital movements, as `billableFlows` returns them. Netted
+   * per day here; which rows are new capital is decided there.
+   */
   ledger: FeeLedgerEntry[];
   /** Annual fee rate as a percent, e.g. 2 for 2%. */
   feeRatePercent: number;
@@ -157,6 +180,37 @@ export function absorbPrefundedCash<T extends FeeLedgerEntry>(
   }
 
   return out;
+}
+
+/**
+ * The quarter's rows that moved new capital, ready for `computeProratedFee`.
+ *
+ * First the bulk-import artifacts go. The legacy book was imported with every
+ * pre-existing position written as a BUY stamped 2026-07-01, inside Q3-CY26,
+ * and the opening value already holds those shares: billing the rows as well
+ * would charge the whole book twice. That is true only of a client the import
+ * covered. For anyone else a 1-July BUY is a real purchase, and dropping it
+ * would leave that capital unbilled all quarter. So `bulkImport` has no
+ * default: the caller must say which client this is (see isBulkImportClient),
+ * exactly as the replay behind the opening value does.
+ *
+ * Then opening cash is netted off the buys that spent it. In this order,
+ * because an artifact spent none: left in, it would use up cash that a real
+ * purchase later drew on, and that purchase would be billed a second time.
+ */
+export function billableFlows<T extends FeeLedgerEntry>(
+  ledger: T[],
+  client: {
+    /** True when this client's 1-July BUYs are import artifacts. */
+    bulkImport: boolean;
+    /** Uninvested cash inside the opening value. */
+    openingCash: number;
+  },
+): FeeLedgerEntry[] {
+  return absorbPrefundedCash(
+    ledger.filter((row) => !isImportArtifact(row, client.bulkImport)),
+    client.openingCash,
+  );
 }
 
 export function computeProratedFee(input: ProrationInput): ProratedFee {
@@ -249,19 +303,6 @@ function netDailyFlows(
 
   for (const row of ledger) {
     if (!DEPLOYMENT_TYPES.has(row.type)) continue;
-
-    /**
-     * The 1-July bulk-import artifacts are NOT trades.
-     *
-     * The legacy book was imported with every pre-existing position written as
-     * a fresh BUY stamped 2026-07-01 - shares actually accumulated over years
-     * before that. Q3-CY26 starts 1 July, so those rows land inside the current
-     * quarter and would read as the entire book being deployed on day one, on
-     * top of the opening value that already represents them. Reusing flows.ts's
-     * predicate rather than restating the cutoff date: these two must agree,
-     * and two copies of a date eventually will not.
-     */
-    if (isImportArtifact(row)) continue;
 
     const d = utcDay(row.date);
     if (d < billingStart || d > end) continue;

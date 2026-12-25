@@ -4,7 +4,9 @@ import { ReviewPackAnalysisService } from './review-pack-analysis.service';
 import { CommentaryProviderFactory } from './ai/commentary-provider.factory';
 import { PROMPT_VERSION } from './ai/gemini-commentary.provider';
 import { validateCommentary } from './fact-validator';
-import { resolvePeriod } from '../portfolio-reconstruction/periods';
+import { packPeriodCode, parsePackDate, resolvePackPeriod } from './pack-period';
+import { loadSubjectInception } from '../portfolio-reconstruction/account-funding';
+import { homeBookMembers } from '../common/family-book';
 import { Market, parseMarket } from '../common/market-scope';
 import { Actor, assertCanAccessClient, assertOwns } from '../common/ownership-scope';
 import { AICommentaryOutput, ReviewSubjectKind } from './review-pack.types';
@@ -26,7 +28,8 @@ const toPrismaSubjectType = (kind: ReviewSubjectKind): PrismaSubjectType =>
  *      malformed JSON, or a failed fact-check) so generation never fails.
  *   5. Upsert the ReviewPack row (the [subjectType, subjectId, periodCode]
  *      cache key means a second "Generate" click reuses the row unless the
- *      caller passes regenerate: true) and append a ReviewPackVersion.
+ *      caller passes regenerate: true) and append a ReviewPackVersion. The
+ *      code of a running or custom window carries its dates (pack-period.ts).
  */
 @Injectable()
 export class ReviewPackService {
@@ -44,16 +47,23 @@ export class ReviewPackService {
     periodCode: string,
     actor: Actor,
     regenerate = false,
+    range: { from?: string; to?: string } = {},
   ): Promise<ReviewPack> {
     const market = await this.marketFor(subjectType, subjectId, actor);
-    const resolved = resolvePeriod(periodCode, { market });
+    const resolved = resolvePackPeriod(periodCode, {
+      market,
+      clientInception: await this.inceptionFor(subjectType, subjectId),
+      from: range.from ? parsePackDate(range.from) : undefined,
+      to: range.to ? parsePackDate(range.to) : undefined,
+    });
+    const storedCode = packPeriodCode(resolved);
 
     const existing = await this.prisma.reviewPack.findUnique({
       where: {
         subjectType_subjectId_periodCode: {
           subjectType: toPrismaSubjectType(subjectType),
           subjectId,
-          periodCode: resolved.period,
+          periodCode: storedCode,
         },
       },
     });
@@ -74,7 +84,7 @@ export class ReviewPackService {
       subjectType: toPrismaSubjectType(subjectType),
       subjectId,
       market,
-      periodCode: resolved.period,
+      periodCode: storedCode,
       periodStart: resolved.from,
       periodEnd: resolved.to,
       benchmarkCode: portfolioAnalysis.benchmarkName ?? undefined,
@@ -238,6 +248,22 @@ export class ReviewPackService {
     assertCanAccessClient(actor, client, 'Client');
     if (!client) throw new NotFoundException('Client not found');
     return parseMarket(client.market);
+  }
+
+  /** Where the subject's history opens, as on its Performance sheet. Access is already checked. */
+  private async inceptionFor(subjectType: ReviewSubjectKind, subjectId: string): Promise<Date | undefined> {
+    const accounts =
+      subjectType === 'family'
+        ? await this.prisma.family
+            .findUnique({
+              where: { id: subjectId },
+              select: { market: true, clients: { select: { id: true, market: true, inceptionDate: true } } },
+            })
+            .then((f) => (f ? homeBookMembers(f, f.clients) : []))
+        : await this.prisma.client
+            .findUnique({ where: { id: subjectId }, select: { id: true, inceptionDate: true } })
+            .then((c) => (c ? [c] : []));
+    return (await loadSubjectInception(this.prisma, accounts)).floor;
   }
 
   private async ownerIdFor(subjectType: ReviewSubjectKind, subjectId: string): Promise<string | null> {

@@ -40,6 +40,7 @@ import { SecurityNamesService } from './security-names.service';
     PerformanceBaselineService,
     BenchmarkHistoryService,
     FamilyPerformanceService,
+    PerformanceInsightsService,
   ],
 })
 export class PortfolioReconstructionModule {}

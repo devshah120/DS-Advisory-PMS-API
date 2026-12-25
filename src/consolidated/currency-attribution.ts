@@ -1,4 +1,6 @@
-import { CashFlow, capitalStartDate, periodMwrr, wholeDays, xirr } from '../analytics/calculators/xirr';
+import { CashFlow } from '../analytics/calculators/xirr';
+import { XirrGap, measureXirr } from '../analytics/calculators/measured-xirr';
+import { combineIntegrity, earliestFunding } from '../analytics/calculators/ledger-integrity';
 import {
   FamilyMemberPerformance,
   FamilyPeriodReturn,
@@ -51,22 +53,35 @@ export interface ConsolidatedAccount extends MeasuredAccount<{ id: string; name:
 export interface WindowSolve {
   returnPct: number | null;
   annualizedReturnPct: number | null;
+  /** Why there is no XIRR p.a. (see measureXirr), and the same in words. */
+  gap?: XirrGap | null;
+  note?: string | null;
   reason?: string;
 }
 
 /**
- * Period money-weighted return and XIRR p.a. for a flow series, with the
- * engine's conventions: de-annualized from the first capital flow, and no
- * annualized figure under 30 invested days.
+ * Period money-weighted return and XIRR p.a. for a flow series, by the helper
+ * every other sheet uses (measureXirr). `accounts` are the ones the series was
+ * built from, already in its currency: they say when the money arrived and
+ * whether their ledgers explain what they hold.
  */
-export function solveWindow(flows: CashFlow[], from: Date, to: Date): WindowSolve {
-  const solved = xirr(flows);
-  const annualized = solved.status === 'ok' ? solved.rate : null;
-  const capitalFrom = capitalStartDate(flows) ?? from;
+export function solveWindow(
+  flows: CashFlow[],
+  from: Date,
+  to: Date,
+  accounts: ReadonlyArray<Pick<ConsolidatedAccount, 'funded' | 'integrity'>> = [],
+): WindowSolve {
+  const solved = measureXirr(flows, to, {
+    openedOn: from,
+    fundedOn: earliestFunding(accounts.map((a) => a.funded ?? null))?.fundedOn,
+    integrity: combineIntegrity(accounts),
+  });
   return {
-    returnPct: annualized !== null ? periodMwrr(annualized, capitalFrom, to) : null,
-    annualizedReturnPct: wholeDays(capitalFrom, to) >= 30 ? annualized : null,
-    reason: solved.status === 'no-solution' ? solved.reason : undefined,
+    returnPct: solved.periodReturn,
+    annualizedReturnPct: solved.annualized,
+    gap: solved.gap,
+    note: solved.note,
+    reason: solved.solverReason ?? (solved.periodReturn === null ? solved.note ?? undefined : undefined),
   };
 }
 
@@ -85,6 +100,7 @@ export function translate(
     openingValue: account.openingValue * at(from),
     closingValue: account.closingValue * closing,
     flows: account.flows.map((f) => ({ date: f.date, amount: f.amount * at(f.date) })),
+    integrity: account.integrity && combineIntegrity([{ integrity: account.integrity, factor: closing }]),
   };
 }
 
@@ -139,8 +155,8 @@ export function attributeCurrency(
   const constantClosing = sum(constant.map((a) => a.closingValue));
   const constantFlows = householdFlows(constant, lateEntrants, from, to, constantOpening, constantClosing);
 
-  const total = solveWindow(flows, from, to);
-  const asset = solveWindow(constantFlows, from, to);
+  const total = solveWindow(flows, from, to, spot);
+  const asset = solveWindow(constantFlows, from, to, constant);
 
   const netFlows = netFlowsOf(flows);
   const gain = closingValue - openingValue - netFlows;

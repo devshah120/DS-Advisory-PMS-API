@@ -129,6 +129,16 @@ describe('market definitions', () => {
     expect(marketForSymbol('^CRSLDX')).toBe('INDIA');
   });
 
+  // The front-month future is what the desk calls "WTI", and the YTD beside it
+  // is measured on the same series (DashboardService.marketOverview).
+  it('quotes WTI from the front-month future', () => {
+    for (const def of Object.values(MARKETS)) {
+      const wti = def.commodities.find((c) => c.code === 'CRUDE');
+      if (wti) expect(wti).toMatchObject({ symbol: 'CL=F', label: 'Crude Oil (WTI)' });
+    }
+    expect(MARKETS.US.commodities.map((c) => c.symbol)).toContain('CL=F');
+  });
+
   it('classifies every index under the market that declares it', () => {
     for (const def of Object.values(MARKETS)) {
       for (const index of def.indices) {

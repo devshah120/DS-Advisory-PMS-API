@@ -1,5 +1,4 @@
 import { bookCurrencyOf } from '../common/trade-currency';
-import { bookKey, livePriceInBook } from '../market/book-price';
 import {
   BadRequestException,
   ConflictException,
@@ -22,7 +21,9 @@ import {
   JUN30_REBASE_DATE,
   rebaseLedgerToJun30,
 } from '../analytics/calculators/flows';
-import { xirr } from '../analytics/calculators/xirr';
+import { measureXirr } from '../analytics/calculators/measured-xirr';
+import { StoredBaseline, fundedInception, ledgerIntegrity } from '../analytics/calculators/ledger-integrity';
+import { livePrices, valueBook } from '../portfolio-summary/portfolio-valuation';
 import {
   DEFAULT_MARKET,
   Market,
@@ -69,94 +70,93 @@ function serialize<T extends { riskProfile: string; status: string; accountingMe
   };
 }
 
-/**
- * Portfolio value and XIRR for the Clients list, DERIVED — never read from the
- * stored Client.portfolioValue / Client.xirr columns.
- *
- * Those columns default to 0 and are only written by the workbook importer; the
- * bulk trade import writes holdings and a transaction ledger but never touches
- * them, so every bulk-imported client read $0.00 / 0.00% on the list. The
- * analytics engine already derives value the same way (quantity × price + cash);
- * this mirrors it so the list agrees with the Performance page.
- *
- *   portfolioValue = Σ(quantity × live price) + cashBalance   (cash is tracked but
- *                    idle — it inflates value, not the deployed-capital XIRR)
- *   xirr           = transactional XIRR over the BUY/SELL/DIVIDEND/FEES ledger,
- *                    terminal value = holdings only (idle cash excluded), or 0
- *                    when the ledger has no trades to solve on.
- *
- * Holdings are valued at LIVE quotes (with stored currentPrice as the fallback),
- * NOT the stored `marketValue` cache — because that is exactly how the Performance
- * page (SnapshotService) values them. Using the stored cache here made the list's
- * XIRR disagree with the Performance page (−38.9% vs −18.1% for Mrugesh) whenever
- * the cache had drifted from the live price. Same terminal value → same XIRR.
- */
+type ListClient = {
+  id: string;
+  name: string;
+  cashBalance: number;
+  holdings: Array<{ clientId: string; ticker: string; quantity: number; averageCost: number; currentPrice: number }>;
+  transactions: Array<{ type: string; amount: number; date: Date; ticker: string | null; quantity: number | null }>;
+  baseline?: StoredBaseline | null;
+};
+
 /**
  * What `rebaseLedgerToJun30` needs to know about a client beyond its ledger:
- * today's quantities, and whether its 1-July BUYs are bulk-import artifacts.
- * Shared by `deriveMetrics` and the list's 30-June close fetch, so the closes
- * fetched are exactly the tickers the rebase will price.
+ * today's quantities, whether its 1-July BUYs are bulk-import artifacts, and
+ * what its stored baseline held on 30-June. Shared by `deriveMetrics` and the
+ * list's 30-June close fetch, so the closes fetched are exactly the tickers
+ * the rebase will price.
  *
- * The stored baseline's date is loaded with the client, so
- * `isBulkImportClient` costs no extra query. It must be passed: judged by its
- * ledger alone, a house-baseline client disagreed with the Performance page
- * about the same 1-July rows.
+ * The stored baseline is loaded with the client, so this costs no extra query.
+ * It must be passed: judged by its ledger alone, a house-baseline client
+ * disagreed with the Performance page about the same 1-July rows.
  */
-function rebaseInputs(client: {
-  holdings: Array<{ ticker: string; quantity: number }>;
-  baseline?: { baselineDate: Date } | null;
-}) {
+function rebaseInputs(client: Pick<ListClient, 'holdings' | 'baseline'>) {
+  const bulkImport = isBulkImportClient({ baselineDate: client.baseline?.baselineDate });
   return {
     currentQuantity: new Map(client.holdings.map((h) => [h.ticker, h.quantity])),
-    bulkImport: isBulkImportClient({ baselineDate: client.baseline?.baselineDate }),
+    bulkImport,
+    baselineCost: new Map(
+      bulkImport ? client.baseline!.holdings.filter((h) => h.quantity > 0).map((h) => [h.ticker, h.averageCost]) : [],
+    ),
   };
 }
 
-function deriveMetrics(
-  client: {
-    cashBalance: number;
-    holdings: Array<{ ticker: string; quantity: number; averageCost: number; currentPrice: number }>;
-    transactions: Array<{ type: string; amount: number; date: Date; ticker: string | null; quantity: number | null }>;
-    baseline?: { baselineDate: Date } | null;
-  },
+/**
+ * Portfolio value and XIRR for the Clients list, DERIVED — never read from the
+ * stored Client.portfolioValue / Client.xirr columns, which default to 0 and
+ * are only written by the workbook importer.
+ *
+ *   portfolioValue = Σ(quantity × live price) + cashBalance, by the valuation
+ *                    the Dashboard and the Holdings page make (valueBook).
+ *   xirr           = transactional XIRR over the 30-June-rebased ledger, in
+ *                    percent, or null with `xirrGap` / `xirrNote` saying why.
+ *                    Terminal value = holdings only: idle cash has no deposit
+ *                    rows, so counting it would read as gain.
+ *   simpleReturn   = the return over the funded span itself, in percent, for
+ *                    an account too young to annualize.
+ *
+ * Whether the rate may be shown is `measureXirr`'s decision, on the same
+ * flows, funding date and ledger check as the Performance sheet. This list
+ * once annualized everything and printed 0 for "no answer": five days at
+ * -1.86% read as -73.42% here and "n/a" there.
+ */
+export function deriveMetrics(
+  client: ListClient,
   /** In this client's book currency, as is `livePrice`. */
   jun30Close: Map<string, number>,
-  /** ticker → live price; falls back to the holding's stored currentPrice when absent. */
-  livePrice: Map<string, number>,
+  /** ticker → live price; the holding's stored currentPrice stands in when absent. */
+  livePrice: ReadonlyMap<string, number>,
+  now: Date = new Date(),
 ) {
-  const holdingsValue = client.holdings.reduce(
-    (s, h) => s + h.quantity * (livePrice.get(h.ticker) ?? h.currentPrice),
-    0,
-  );
-  const portfolioValue = holdingsValue + client.cashBalance;
+  const value = valueBook([client], client.holdings, livePrice);
+  const { currentQuantity, bulkImport, baselineCost } = rebaseInputs(client);
 
-  // Every client is transactional now (see create/update). Terminal value is
-  // holdings only — idle cash is excluded from the transactional return.
-  //
-  // The ledger is rebased onto a 30-June-2026 cost basis first — the SAME shared
-  // transform the Performance page uses (rebaseLedgerToJun30 in flows.ts) — so the
-  // list's XIRR matches the Performance page instead of showing the exploded
-  // pre-rebase figure. Without this the two pages disagreed: Performance read
-  // −16.9% while the list still showed +23,000,000%.
-  //
-  // Every client is rebased, including one whose ledger predates 30-June: the
-  // house reports every book from the same 30-June base (see JUN30_REBASE_DATE).
-  const { currentQuantity, bulkImport } = rebaseInputs(client);
+  // The ledger is rebased onto a 30-June-2026 cost basis first, the SAME shared
+  // transform the Performance page uses. Every client is rebased, including one
+  // whose ledger predates 30-June: the house reports every book from that base
+  // (see JUN30_REBASE_DATE).
+  const rebased = rebaseLedgerToJun30(client.transactions, jun30Close, currentQuantity, bulkImport, baselineCost);
+  // Today as a date, the close every Performance window is measured to.
+  const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const built = buildFlows(rebased, 'TRANSACTIONAL', value.investedMarketValue, today);
+  const funded = fundedInception(client.transactions, client.baseline);
+  const measured = measureXirr(built.status === 'ok' ? built.flows : [], today, {
+    openedOn: JUN30_REBASE_DATE,
+    fundedOn: funded?.fundedOn,
+    integrity: ledgerIntegrity(client.transactions, client.holdings, client.baseline),
+  });
 
-  const rebased = rebaseLedgerToJun30(
-    client.transactions,
-    jun30Close,
-    currentQuantity,
-    bulkImport,
-  );
-  const built = buildFlows(rebased, 'TRANSACTIONAL', holdingsValue, new Date());
-  let rate = 0;
-  if (built.status === 'ok') {
-    const solved = xirr(built.flows);
-    if (solved.status === 'ok') rate = solved.rate * 100; // the list renders a percent
-  }
-
-  return { portfolioValue, xirr: rate };
+  const percent = (v: number | null) => (v === null ? null : v * 100);
+  return {
+    portfolioValue: value.totalAum,
+    investedValue: value.investedMarketValue,
+    xirr: percent(measured.annualized),
+    xirrGap: measured.gap,
+    xirrNote: measured.note,
+    // Built from the same flows the ledger check just rejected, so not shown either.
+    simpleReturn: measured.gap === 'INCOMPLETE_LEDGER' ? null : percent(measured.periodReturn),
+    fundedOn: funded?.fundedOn ?? null,
+  };
 }
 
 @Injectable()
@@ -455,7 +455,10 @@ export class ClientsService {
           // family selector is built from the same read.
           family: { select: { id: true, name: true } },
           // Decides whether the 1-July rows are import artifacts (rebaseInputs).
-          baseline: { select: { baselineDate: true } },
+          // Its holdings are what the client held on 30-June when no trade says so.
+          baseline: {
+            select: { baselineDate: true, holdings: { select: { ticker: true, quantity: true, averageCost: true } } },
+          },
         },
       }),
       this.prisma.client.count({ where }),
@@ -482,31 +485,21 @@ export class ClientsService {
         clients
           .filter((c) => bookCurrencyOf(c) === book)
           .flatMap((c) => {
-            const { currentQuantity, bulkImport } = rebaseInputs(c);
-            return [...jun30Quantities(c.transactions, currentQuantity, bulkImport).keys()];
+            const { currentQuantity, bulkImport, baselineCost } = rebaseInputs(c);
+            return [...jun30Quantities(c.transactions, currentQuantity, bulkImport, baselineCost).keys()];
           }),
       );
       jun30Close.set(book, await this.prices.closesOn([...jun30Tickers], JUN30_REBASE_DATE, book));
     }
 
-    // Stored tickers are already fully qualified ('RELIANCE.NS'), so the market
-    // is read off the symbol itself rather than the client's — a lookup here
-    // needs no hint and stays correct even for a mixed page of both books.
-    const livePrice = new Map(books.map((book) => [book, new Map<string, number>()]));
-    const held = new Map(
-      clients.flatMap((c) =>
-        c.holdings.map((h) => [bookKey(h.ticker, bookCurrencyOf(c)), { ticker: h.ticker, book: bookCurrencyOf(c) }] as const),
+    // Priced per book, because a holding's cost is in its book's currency.
+    const livePrice = new Map(
+      await Promise.all(
+        books.map(async (book) => {
+          const held = clients.filter((c) => bookCurrencyOf(c) === book).flatMap((c) => c.holdings);
+          return [book, await livePrices(this.market, held.map((h) => h.ticker), book)] as const;
+        }),
       ),
-    );
-    await Promise.all(
-      [...held.values()].map(async ({ ticker, book }) => {
-        try {
-          const price = await livePriceInBook(this.market, ticker, book, marketForSymbol(ticker));
-          if (price !== undefined) livePrice.get(book)!.set(ticker, price);
-        } catch {
-          // Absent → deriveMetrics falls back to the holding's stored currentPrice.
-        }
-      }),
     );
 
     return {
@@ -524,6 +517,32 @@ export class ClientsService {
       limit: take,
       totalPages: Math.ceil(total / take),
     };
+  }
+
+  /**
+   * The clients an actor may pick from, and nothing that needs a price.
+   *
+   * `findAll` values every holding live and rebases every ledger, which can
+   * take many seconds. A picker that waited on it showed "Loading…" for as
+   * long, and forever if a quote never answered.
+   */
+  async roster(actor: Actor, market?: Market) {
+    const clients = await this.prisma.client.findMany({
+      where: { ...clientWhere(actor), ...(market ? { market } : {}) },
+      select: {
+        id: true,
+        name: true,
+        broker: true,
+        accountNumber: true,
+        market: true,
+        currency: true,
+        status: true,
+        cashBalance: true,
+        family: { select: { id: true, name: true } },
+      },
+      orderBy: { name: 'asc' },
+    });
+    return clients.map((c) => ({ ...c, status: toApi(c.status) }));
   }
 
   /**

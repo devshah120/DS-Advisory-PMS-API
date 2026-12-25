@@ -2,10 +2,11 @@ import { BadRequestException, Injectable, Logger, NotFoundException } from '@nes
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { PortfolioHistoryService } from '../portfolio-reconstruction/portfolio-history.service';
-import { INCEPTION_DATE } from '../analytics/calculators/flows';
+import { INCEPTION_DATE, isBulkImportClient } from '../analytics/calculators/flows';
 import {
   FeeSegment,
-  absorbPrefundedCash,
+  averageDailyBase,
+  billableFlows,
   computeProratedFee,
 } from '../analytics/calculators/fee-proration';
 import { Market, currencyForMarket } from '../common/market-scope';
@@ -21,6 +22,8 @@ export interface ClientFeeRow {
    * deployed during the quarter. Not quarter-end NAV — see computeFee.
    */
   portfolioValue: number;
+  /** Average capital billed per day; the fee is a fixed multiple of it. See averageDailyBase. */
+  averageDailyAum: number | null;
   /** Portfolio value at the quarter's start. Null on pre-proration frozen rows. */
   openingValue: number | null;
   /**
@@ -98,6 +101,8 @@ export interface FamilyFeeInvoice {
     billedCount: number;
     /** Σ of the member portfolio values the fee was charged on. */
     portfolioValue: number;
+    /** Σ of the member averages, so the column foots. */
+    averageDailyAum: number;
     /** THE invoice total — Σ of the member fee amounts, nothing re-derived. */
     feeAmount: number;
     /**
@@ -122,6 +127,12 @@ export interface FeeQuarterOption {
 
 const QUARTER_CODE = /^Q([1-4])-CY(\d{2})$/;
 const MS_PER_DAY = 86_400_000;
+
+/**
+ * Clients priced at once. An opening value whose stored copy is out of date is
+ * replayed from the ledger, and a firm-wide table can hold many of those.
+ */
+const FEE_CONCURRENCY = 4;
 
 @Injectable()
 export class ReportsService {
@@ -214,19 +225,20 @@ export class ReportsService {
     });
     const storedByClient = new Map(stored.map((row) => [row.clientId, row]));
 
-    const rows: ClientFeeRow[] = [];
+    // A client whose mandate began after the quarter ended was never billable
+    // for it — omit rather than emit a zero, which reads as "we billed them
+    // nothing" instead of "they weren't a client yet".
+    const billable = clients.filter(
+      (c) => storedByClient.has(c.id) || utcDay(c.inceptionDate) <= end,
+    );
 
-    for (const client of clients) {
+    const bulkImported = await this.bulkImportedAmong(
+      billable.filter((c) => !storedByClient.has(c.id)).map((c) => c.id),
+    );
+
+    return inBatches(billable, async (client) => {
       const frozen = storedByClient.get(client.id);
-      if (frozen) {
-        rows.push(fromStoredRow(frozen, client.name, client.currency));
-        continue;
-      }
-
-      // A client whose mandate began after the quarter ended was never
-      // billable for it — omit rather than emit a zero, which reads as
-      // "we billed them nothing" instead of "they weren't a client yet".
-      if (utcDay(client.inceptionDate) > end) continue;
+      if (frozen) return fromStoredRow(frozen, client.name, client.currency);
 
       const computed = await this.computeFee(
         {
@@ -235,18 +247,70 @@ export class ReportsService {
           feeRatePercent: client.feeRatePercent,
           inceptionDate: client.inceptionDate,
           currency: client.currency,
+          bulkImport: bulkImported.has(client.id),
         },
         { code, label, start, end },
         { isClosed, asOf: today },
       );
 
-      if (isClosed) {
-        await this.freeze(computed);
-      }
-      rows.push(computed);
-    }
+      if (isClosed) await this.freeze(computed);
+      return computed;
+    });
+  }
 
-    return rows;
+  /**
+   * Every locked fee of a quarter beside what that quarter comes to now: the
+   * rate that was billed, today's ledger and today's rules. For checking a
+   * billing fix against what was already invoiced (compare-locked-fees.ts).
+   *
+   * Reads only. A locked fee is what the client was billed, and nothing here
+   * stores the second figure or replaces the first. Includes clients who have
+   * since become inactive: they were billed too.
+   */
+  async recalculateLocked(
+    code: string,
+  ): Promise<Array<{ billed: ClientFeeRow; recalculated: ClientFeeRow }>> {
+    const { start, end, label } = parseQuarterCode(code);
+    const stored = await this.prisma.clientFeeSchedule.findMany({ where: { quarter: code } });
+    const billedTo = new Map(stored.map((row) => [row.clientId, row]));
+    const clientIds = [...billedTo.keys()];
+
+    const clients = await this.prisma.client.findMany({
+      where: { id: { in: clientIds } },
+      orderBy: { name: 'asc' },
+    });
+    const bulkImported = await this.bulkImportedAmong(clientIds);
+
+    return inBatches(clients, async (client) => {
+      const billed = fromStoredRow(billedTo.get(client.id)!, client.name, client.currency);
+      const recalculated = await this.computeFee(
+        {
+          id: client.id,
+          name: client.name,
+          feeRatePercent: billed.feeRatePercent,
+          inceptionDate: client.inceptionDate,
+          currency: client.currency,
+          bulkImport: bulkImported.has(client.id),
+        },
+        { code, label, start, end },
+        { isClosed: true, asOf: end },
+      );
+      return { billed, recalculated };
+    });
+  }
+
+  /**
+   * Which of these clients came in through the 1-July bulk import, so that
+   * their 1-July BUYs are the opening book and not purchases. Decided by the
+   * STORED baseline, the rule every valuation follows (isBulkImportClient).
+   */
+  private async bulkImportedAmong(clientIds: string[]): Promise<Set<string>> {
+    if (!clientIds.length) return new Set();
+    const baselines = await this.prisma.portfolioBaseline.findMany({
+      where: { clientId: { in: clientIds } },
+      select: { clientId: true, baselineDate: true },
+    });
+    return new Set(baselines.filter(isBulkImportClient).map((b) => b.clientId));
   }
 
   /**
@@ -260,10 +324,11 @@ export class ReportsService {
    * The arithmetic lives in fee-proration.ts; this method's job is to assemble
    * its three inputs.
    *
-   * THE OPENING VALUE is the portfolio at quarter start, read from that day's
-   * snapshot or replayed from the baseline. Note this is the day BEFORE the
-   * quarter opens: a trade on day one must count as a flow, not be silently
-   * folded into the opening book and billed for the full quarter.
+   * THE OPENING VALUE is the portfolio at quarter start: that day's stored
+   * snapshot while the ledger still agrees with it, otherwise a replay. Note
+   * this is the day BEFORE the quarter opens: a trade on day one must count as
+   * a flow, not be silently folded into the opening book and billed for the
+   * full quarter.
    *
    * THE FLOWS are BUY and SELL rows — the TRANSACTIONAL method, the same
    * ledger the client's XIRR is measured on. The client is billed on capital
@@ -274,7 +339,15 @@ export class ReportsService {
    * today and the row is flagged an estimate.
    */
   private async computeFee(
-    client: { id: string; name: string; feeRatePercent: number; inceptionDate: Date; currency: string },
+    client: {
+      id: string;
+      name: string;
+      feeRatePercent: number;
+      inceptionDate: Date;
+      currency: string;
+      /** True when the client's 1-July BUYs are import artifacts, not trades. */
+      bulkImport: boolean;
+    },
     quarter: { code: string; label: string; start: Date; end: Date },
     ctx: { isClosed: boolean; asOf: Date },
   ): Promise<ClientFeeRow> {
@@ -283,7 +356,7 @@ export class ReportsService {
     // The day before the quarter opens — see the note above on why day-one
     // trades must remain visible as flows.
     const openingAsOf = new Date(quarter.start.getTime() - MS_PER_DAY);
-    const opening = await this.valueAsOf(client.id, openingAsOf);
+    const opening = await this.openingBook(client.id, openingAsOf);
 
     const ledger = await this.prisma.transaction.findMany({
       where: {
@@ -310,8 +383,10 @@ export class ReportsService {
      * returns money to the cash sleeve rather than drawing it down, and the
      * opening book it reduces was already billed in full.
      */
-    const openingCash = await this.uninvestedCashAt(client.id, openingAsOf);
-    const billableLedger = absorbPrefundedCash(ledger, openingCash);
+    const billableLedger = billableFlows(ledger, {
+      bulkImport: client.bulkImport,
+      openingCash: opening.cash,
+    });
 
     const prorated = computeProratedFee({
       openingValue: opening.value,
@@ -328,6 +403,11 @@ export class ReportsService {
       clientName: client.name,
       feeRatePercent: client.feeRatePercent,
       portfolioValue: prorated.billableValue,
+      averageDailyAum: averageDailyBase({
+        segments: prorated.segments,
+        daysBilled: prorated.daysBilled,
+        portfolioValue: prorated.billableValue,
+      }),
       openingValue: prorated.openingValue,
       segments: prorated.segments,
       quarter: quarter.code,
@@ -344,57 +424,33 @@ export class ReportsService {
   }
 
   /**
-   * The UNINVESTED cash inside the opening value, which a later BUY spends
-   * rather than adds to.
+   * The portfolio the quarter opened with: its whole value, and the UNINVESTED
+   * cash inside that value, which a later BUY spends rather than adds to. Both
+   * from one read, so the cash is always part of the total beside it.
    *
-   * Read through the same snapshot-then-replay path as the opening value
-   * itself, so the cash figure and the total it is part of always come from
-   * the same picture of the portfolio. Returns 0 when the portfolio cannot be
-   * valued — the opening value is then 0 too, and nothing is absorbed.
-   */
-  private async uninvestedCashAt(clientId: string, date: Date): Promise<number> {
-    const snapshot = await this.history.getSnapshot(clientId, date);
-    if (snapshot) return Math.max(0, snapshot.cashValue);
-
-    try {
-      const replayed = await this.history.getPortfolioAsOf(clientId, date);
-      return Math.max(0, replayed.cash);
-    } catch {
-      // valueAsOf has already logged this client's valuation failure; a second
-      // warning for the same cause would only make the fee run noisier.
-      return 0;
-    }
-  }
-
-  /**
-   * Portfolio value on a given date, preferring the stored snapshot and
-   * falling back to a replay. Returns 0 (source 'unavailable') rather than
-   * throwing when the client has no baseline to replay from — one unbillable
-   * client must not fail the whole firm's fee run.
+   * Always through getPortfolioAsOf, never the raw snapshot row. A snapshot is
+   * a copy of the ledger on the day it was written; a trade entered, corrected
+   * or deleted afterwards leaves it out of date, and a fee billed from it is
+   * then frozen for good. getPortfolioAsOf checks for exactly that and replays
+   * the ledger when the copy no longer matches.
    *
-   * Generalised from a quarter-END helper when proration arrived: the fee now
-   * needs the quarter's OPENING value as well, and two copies of the
-   * snapshot-then-replay fallback would eventually disagree about which
-   * sources are acceptable.
+   * Returns 0 (source 'unavailable') rather than throwing when the client
+   * cannot be valued on that date — one unbillable client must not fail the
+   * whole firm's fee run.
    */
-  private async valueAsOf(
+  private async openingBook(
     clientId: string,
     date: Date,
-  ): Promise<{ value: number; source: string }> {
-    const snapshot = await this.history.getSnapshot(clientId, date);
-    if (snapshot) {
-      return { value: snapshot.totalValue, source: 'snapshot' };
-    }
-
+  ): Promise<{ value: number; cash: number; source: string }> {
     try {
-      const replayed = await this.history.getPortfolioAsOf(clientId, date);
-      return { value: replayed.portfolioValue, source: 'reconstruction' };
+      const book = await this.history.getPortfolioAsOf(clientId, date);
+      return { value: book.portfolioValue, cash: book.cash, source: book.source };
     } catch (error) {
       this.logger.warn(
         `No portfolio value for client=${clientId} at ${toIsoDate(date)}: ` +
           `${(error as Error).message}`,
       );
-      return { value: 0, source: 'unavailable' };
+      return { value: 0, cash: 0, source: 'unavailable' };
     }
   }
 
@@ -621,6 +677,7 @@ export class ReportsService {
         memberCount: family.clients.length,
         billedCount: lines.length,
         portfolioValue,
+        averageDailyAum: lines.reduce((s, r) => s + (r.averageDailyAum ?? 0), 0),
         feeAmount,
         effectiveAnnualRatePercent,
       },
@@ -652,6 +709,15 @@ export class ReportsService {
       memberCount: homeBookMembers(f, f.clients).length,
     }));
   }
+}
+
+/** Runs `work` a few clients at a time, results in the order of `items`. */
+async function inBatches<T, R>(items: T[], work: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < items.length; i += FEE_CONCURRENCY) {
+    out.push(...(await Promise.all(items.slice(i, i + FEE_CONCURRENCY).map(work))));
+  }
+  return out;
 }
 
 function utcDay(d: Date): Date {
@@ -721,12 +787,14 @@ function fromStoredRow(
   clientName: string,
   currency: string,
 ): ClientFeeRow {
+  const segments = Array.isArray(row.segments) ? (row.segments as FeeSegment[]) : [];
   return {
     clientId: row.clientId,
     clientName,
     currency,
     feeRatePercent: row.feeRatePercent,
     portfolioValue: row.portfolioValue,
+    averageDailyAum: averageDailyBase({ ...row, segments }),
     openingValue: row.openingValue,
     /**
      * Rows frozen before segmented proration shipped carry no breakdown. An
@@ -734,7 +802,7 @@ function fromStoredRow(
      * single-NAV basis and there are no segments to show. Callers render the
      * total alone rather than inventing a breakdown that was never billed.
      */
-    segments: Array.isArray(row.segments) ? (row.segments as FeeSegment[]) : [],
+    segments,
     quarter: row.quarter,
     quarterLabel: row.quarterLabel,
     quarterStart: toIsoDate(row.quarterStart),

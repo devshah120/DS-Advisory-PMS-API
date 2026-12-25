@@ -356,7 +356,11 @@ describe('the cash balance has no vote on the return', () => {
         // is what this fixture has always implicitly been.
         findFirst: jest.fn().mockResolvedValue(null),
       },
-      portfolioBaseline: { findUnique: jest.fn().mockResolvedValue(null) },
+      portfolioBaseline: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      holding: { findMany: jest.fn().mockResolvedValue([]) },
     } as unknown as PrismaService;
 
     const benchmarkHistory = {

@@ -2,13 +2,15 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { PrismaService } from '../common/prisma/prisma.service';
 import { PortfolioHistoryService } from './portfolio-history.service';
 import { BenchmarkHistoryService, BenchmarkWindowResult } from './benchmark-history.service';
+import { CashFlow, capitalStartDate } from '../analytics/calculators/xirr';
+import { XirrGap, measureXirr } from '../analytics/calculators/measured-xirr';
 import {
-  CashFlow,
-  capitalStartDate,
-  periodMwrr,
-  wholeDays,
-  xirr,
-} from '../analytics/calculators/xirr';
+  FundedInception,
+  LedgerIntegrity,
+  combineIntegrity,
+  earliestFunding,
+} from '../analytics/calculators/ledger-integrity';
+import { AccountFunding, loadAccountFunding } from './account-funding';
 import { AccountingMethod, isBulkImportClient, valuedWindowFlows } from '../analytics/calculators/flows';
 import { AssetScope } from '../common/asset-class';
 import { scopeLedger, scopePortfolio } from './asset-scope';
@@ -27,6 +29,9 @@ export interface MeasuredAccount<C extends { id: string; name: string } = { id: 
   openingValue: number;
   closingValue: number;
   flows: CashFlow[];
+  /** When the account's money arrived, and how much of its book the ledger explains. */
+  funded?: FundedInception | null;
+  integrity?: LedgerIntegrity;
 }
 
 /**
@@ -59,8 +64,10 @@ export interface FamilyMemberPerformance {
    * A null does NOT remove the member from the household total.
    */
   returnPct: number | null;
-  /** The same rate per annum. Null under 30 invested days. */
+  /** The same rate per annum. Null when `xirrGap` says why. */
   annualizedReturnPct: number | null;
+  xirrGap?: XirrGap | null;
+  xirrNote?: string | null;
   returnReason?: string;
 
   /**
@@ -118,6 +125,11 @@ export interface FamilyPeriodReturn {
   /** THE headline: money-weighted return for the household as one account. */
   returnPct: number | null;
   annualizedReturnPct: number | null;
+  /** Why there is no XIRR p.a. (see PeriodReturn.xirrGap), and the same in words. */
+  xirrGap?: XirrGap | null;
+  xirrNote?: string | null;
+  /** The day the household's first account was funded. */
+  fundedOn?: Date | null;
   returnReason?: string;
   /** (closing − opening) / opening. A reconciliation line, never the headline. */
   simpleReturnPct: number | null;
@@ -214,6 +226,8 @@ export class FamilyPerformanceService {
     benchmarkOverride?: string,
     /** One sleeve only (see asset-scope.ts); 'ALL' is the whole household. */
     scope: AssetScope = 'ALL',
+    /** Every member's funding, when a caller measuring several windows has it. */
+    knownFunding?: Map<string, AccountFunding>,
   ): Promise<FamilyPeriodReturn> {
     const family = await this.prisma.family.findUnique({
       where: { id: familyId },
@@ -265,8 +279,9 @@ export class FamilyPerformanceService {
     // goes through the same snapshot-first / reconstruct-fallback path a single
     // client's sheet uses, so a member's contribution here and that member's
     // own page are answered by the same code rather than by two engines.
+    const funding = knownFunding ?? (await loadAccountFunding(this.prisma, family.clients.map((c) => c.id), scope));
     const measured = await Promise.all(
-      family.clients.map((c) => this.measureAccount(c, from, to, scope)),
+      family.clients.map((c) => this.measureAccount(c, from, to, scope, funding.get(c.id))),
     );
 
     const openingValue = measured.reduce((s, m) => s + m.openingValue, 0);
@@ -313,14 +328,15 @@ export class FamilyPerformanceService {
     ]);
     const assignedBenchmarkCode = override ? assigned : benchmark?.code ?? null;
 
-    const solved = xirr(flows);
-    const annualized = solved.status === 'ok' ? solved.rate : null;
-    // Same de-annualization, same 365-day basis, same capital-start date and
-    // same 30-day floor as the single-client engine, so a one-member family
-    // reports exactly what that member's own sheet reports.
-    const capitalFrom = capitalStartDate(flows) ?? from;
-    const returnPct = annualized !== null ? periodMwrr(annualized, capitalFrom, to) : null;
-    const annualizedReturnPct = wholeDays(capitalFrom, to) >= 30 ? annualized : null;
+    // The single-client engine's own helper, so a one-member family reports
+    // exactly what that member's own sheet reports.
+    const solved = measureXirr(flows, to, {
+      openedOn: from,
+      fundedOn: earliestFunding(measured.map((m) => m.funded ?? null))?.fundedOn,
+      integrity: combineIntegrity(measured),
+    });
+    const returnPct = solved.periodReturn;
+    const annualizedReturnPct = solved.annualized;
 
     const netFlows = flows.slice(1, -1).reduce((sum, f) => sum - f.amount, 0);
 
@@ -343,7 +359,10 @@ export class FamilyPerformanceService {
       netFlows,
       returnPct,
       annualizedReturnPct,
-      returnReason: solved.status === 'no-solution' ? solved.reason : undefined,
+      xirrGap: solved.gap,
+      xirrNote: solved.note,
+      fundedOn: earliestFunding(measured.map((m) => m.funded ?? null))?.fundedOn ?? null,
+      returnReason: solved.solverReason ?? (returnPct === null ? solved.note ?? undefined : undefined),
       simpleReturnPct: openingValue > 0 ? (closingValue - openingValue) / openingValue : null,
       benchmark,
       alpha:
@@ -370,6 +389,8 @@ export class FamilyPerformanceService {
     from: Date,
     to: Date,
     scope: AssetScope = 'ALL',
+    /** Already loaded by a caller measuring several accounts or windows. */
+    knownFunding?: AccountFunding,
   ): Promise<MeasuredAccount<C>> {
     // The cash-flow method is retired product-wide: every member is
     // measured transactionally regardless of what is stored, matching
@@ -377,7 +398,8 @@ export class FamilyPerformanceService {
     // as CASH_FLOW in the database must not compute differently in the
     // household view than on their own Performance page.
     const method: AccountingMethod = 'TRANSACTIONAL';
-    const [openPortfolio, closePortfolio, flows] = await Promise.all([
+    const [funding, openPortfolio, closePortfolio, flows] = await Promise.all([
+      knownFunding ?? loadAccountFunding(this.prisma, [c.id], scope).then((m) => m.get(c.id)!),
       this.history.getPortfolioAsOf(c.id, from).then((p) => scopePortfolio(p, scope)),
       this.history.getPortfolioAsOf(c.id, to).then((p) => scopePortfolio(p, scope)),
       this.memberFlows(c.id, from, to, method, scope),
@@ -394,6 +416,8 @@ export class FamilyPerformanceService {
       openingValue: openPortfolio.holdingsValue,
       closingValue: closePortfolio.holdingsValue,
       flows,
+      funded: funding.inception,
+      integrity: funding.integrity,
     };
   }
 
@@ -550,6 +574,8 @@ export function memberRows(
     openingValue: number;
     closingValue: number;
     flows: CashFlow[];
+    funded?: FundedInception | null;
+    integrity?: LedgerIntegrity;
   }>,
   lateEntrants: FamilyPeriodReturn['lateEntrants'],
   from: Date,
@@ -611,14 +637,19 @@ export function memberRows(
       // start when it had an opening value, its first purchase when it was
       // funded mid-window. A single deposit therefore reads exactly
       // gain ÷ capital, and the figure matches the member's own sheet.
-      const solved = xirr([...memberFlows, { date: to, amount: m.closingValue }]);
-      const annualized = solved.status === 'ok' ? solved.rate : null;
+      const solved = measureXirr([...memberFlows, { date: to, amount: m.closingValue }], to, {
+        openedOn: m.openingValue > 0 ? from : undefined,
+        fundedOn: m.funded?.fundedOn,
+        integrity: m.integrity,
+      });
 
       return {
         ...base,
-        returnPct: annualized !== null ? periodMwrr(annualized, capitalFrom, to) : null,
-        annualizedReturnPct: wholeDays(capitalFrom, to) >= 30 ? annualized : null,
-        returnReason: solved.status === 'no-solution' ? solved.reason : undefined,
+        returnPct: solved.periodReturn,
+        annualizedReturnPct: solved.annualized,
+        xirrGap: solved.gap,
+        xirrNote: solved.note,
+        returnReason: solved.solverReason,
       };
     })
     .sort((a, b) => b.closingValue - a.closingValue);

@@ -1,3 +1,4 @@
+import { growthFactor, growthToClose } from '../analytics/calculators/growth';
 import { CashFlow } from '../analytics/calculators/xirr';
 
 /**
@@ -13,6 +14,13 @@ import { CashFlow } from '../analytics/calculators/xirr';
  * The benchmark is the same money in the index: every flow buys or sells index
  * units at that day's close. On a window with no flows that is exactly the
  * index's own close rebased to 100.
+ *
+ * A session's flows are treated as arriving before that session's move, and its
+ * value as struck after it (see growthToClose). A deposit is therefore never
+ * the reason the line moves on the day it lands.
+ *
+ * A session with no price for a holding is valued at that holding's last close
+ * (HistoricalPriceService.closeSeries), never at zero.
  */
 
 export interface EquityCurvePoint {
@@ -35,62 +43,7 @@ export interface EquityCurve {
 const DAY_MS = 86_400_000;
 const iso = (d: Date) => d.toISOString().slice(0, 10);
 
-/**
- * The growth factor over [first flow, `at`] that turns `flows` into `terminal`.
- *
- * The same root as XIRR, solved as growth over the elapsed span instead of as
- * an annual rate. A 3% move in one day is an annual rate of millions of
- * percent, outside any bracket XIRR can search; here it is simply 1.03.
- *
- * Null when the flows have no solution.
- */
-export function growthFactor(
-  flows: ReadonlyArray<CashFlow>,
-  terminal: number,
-  at: Date,
-  guess = 1,
-): number | null {
-  const live = flows.filter((f) => f.amount !== 0);
-  if (!live.length || !(terminal > 0)) return null;
-
-  const t0 = Math.min(...live.map((f) => f.date.getTime()));
-  const span = at.getTime() - t0;
-  const legs = live.map((f) => ({
-    capital: -f.amount,
-    e: span > 0 ? (at.getTime() - f.date.getTime()) / span : 1,
-  }));
-
-  const f = (g: number) => legs.reduce((s, l) => s + l.capital * g ** l.e, 0) - terminal;
-  const df = (g: number) => legs.reduce((s, l) => s + l.capital * l.e * g ** (l.e - 1), 0);
-  const tolerance = terminal * 1e-10;
-
-  // Newton from the previous day's answer keeps a book with several sign
-  // changes on one continuous root rather than hopping between them.
-  let g = guess;
-  for (let i = 0; i < 60; i++) {
-    const y = f(g);
-    if (Math.abs(y) < tolerance) return g;
-    const next = g - y / df(g);
-    if (!Number.isFinite(next) || next <= 0) break;
-    g = next;
-  }
-
-  let lo = 1e-4;
-  let hi = 100;
-  let yLo = f(lo);
-  if (yLo * f(hi) > 0) return null;
-  for (let i = 0; i < 200; i++) {
-    const mid = (lo + hi) / 2;
-    const y = f(mid);
-    if (Math.abs(y) < tolerance || hi - lo < 1e-12) return mid;
-    if (yLo * y < 0) hi = mid;
-    else {
-      lo = mid;
-      yLo = y;
-    }
-  }
-  return null;
-}
+export { growthFactor };
 
 export interface EquityCurveInput {
   /** Valuation dates, ascending: the window's open first, its close last. */
@@ -103,10 +56,16 @@ export interface EquityCurveInput {
   indexLevel: ((date: Date) => number | null) | null;
   /** The sheet's own period returns, which the last point must equal. */
   closing: { portfolio: number; benchmark: number | null };
+  /**
+   * The day the account's money arrived (see fundedInception). A line that
+   * starts mid-window starts here, the same date the footnote and the 30-day
+   * test use; an IST-stamped trade otherwise starts it a day early.
+   */
+  fundedOn?: Date;
 }
 
 export function buildEquityCurve(input: EquityCurveInput): EquityCurvePoint[] {
-  const { dates, values, flowsThrough, indexLevel, closing } = input;
+  const { dates, values, flowsThrough, indexLevel, closing, fundedOn } = input;
   const last = dates.length - 1;
   const points: EquityCurvePoint[] = [];
   let portfolio = 1;
@@ -122,10 +81,11 @@ export function buildEquityCurve(input: EquityCurveInput): EquityCurvePoint[] {
       const flows: CashFlow[] = [{ date: dates[0], amount: -values[0] }, ...flowsThrough(i)];
       // No capital has arrived yet: the line starts when the money does.
       if (!flows.some((f) => f.amount !== 0)) continue;
+      if (!points.length && fundedOn && dates[i] < fundedOn) continue;
 
       // Between selling out and buying back nothing is invested, so nothing moves.
       if (values[i] > 0) {
-        const solved = growthFactor(flows, values[i], dates[i], portfolio);
+        const solved = growthToClose(flows, values[i], dates[i], dates[0], portfolio);
         if (solved === null) continue;
         portfolio = solved;
 
@@ -137,15 +97,22 @@ export function buildEquityCurve(input: EquityCurveInput): EquityCurvePoint[] {
             const level = indexLevel(f.date);
             units = level && units !== null ? units - f.amount / level : null;
           }
-          const grown = close && units !== null ? growthFactor(flows, units * close, dates[i], benchmark) : null;
+          const grown = close && units !== null ? growthToClose(flows, units * close, dates[i], dates[0], benchmark) : null;
           if (grown !== null) benchmark = grown;
         }
       }
     }
 
-    // A book funded mid-window starts at 100 on the valuation before its first purchase.
+    // A book funded mid-window starts at 100 on the day its money arrived: what
+    // was paid, before anything moved. That day's own move is in the next point.
+    // Money that arrived on the closing day leaves only the day before to start from.
     if (!points.length) {
-      points.push({ date: iso(dates[i - 1]), portfolio: 100, benchmark: benchmark === null ? null : 100 });
+      points.push({
+        date: iso(i === last ? dates[i - 1] : dates[i]),
+        portfolio: 100,
+        benchmark: benchmark === null ? null : 100,
+      });
+      if (i !== last) continue;
     }
     points.push({
       date: iso(dates[i]),

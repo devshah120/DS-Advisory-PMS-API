@@ -2,13 +2,9 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { PortfolioHistoryService } from './portfolio-history.service';
 import { BenchmarkHistoryService, BenchmarkWindowResult } from './benchmark-history.service';
-import {
-  CashFlow,
-  capitalStartDate,
-  periodMwrr,
-  wholeDays,
-  xirr,
-} from '../analytics/calculators/xirr';
+import { CashFlow } from '../analytics/calculators/xirr';
+import { XirrGap, measureXirr } from '../analytics/calculators/measured-xirr';
+import { AccountFunding, loadAccountFunding } from './account-funding';
 import { AccountingMethod, isBulkImportClient, valuedWindowFlows } from '../analytics/calculators/flows';
 import { ResolvedPeriod } from './periods';
 import { Market, benchmarksFor } from '../common/market-scope';
@@ -60,8 +56,14 @@ export interface PeriodReturn {
    * the note on `simpleReturnPct` for why that distinction is not academic.
    */
   returnPct: number | null;
-  /** The same money-weighted rate, annualized. Null on windows under 30 days. */
+  /** The same money-weighted rate, annualized. Null when `xirrGap` says why. */
   annualizedReturnPct: number | null;
+  /** Why there is no XIRR p.a.: under 30 days funded, an incomplete ledger, or no solution. */
+  xirrGap?: XirrGap | null;
+  /** `xirrGap` in words, for the tooltip. */
+  xirrNote?: string | null;
+  /** The day this account's money first arrived: the one date the 30-day test counts from. */
+  fundedOn?: Date | null;
   /** Set when the solver could not find a rate, so the sheet can say why. */
   returnReason?: string;
 
@@ -182,10 +184,13 @@ export class PerformanceBaselineService {
      * asset-scope.ts). 'ALL' is the whole book, unchanged.
      */
     scope: AssetScope = 'ALL',
+    /** Already loaded by a caller measuring several windows of one account. */
+    knownFunding?: AccountFunding,
   ): Promise<PeriodReturn> {
     const { from, to } = resolved;
 
-    const [client, openingValue, closingPortfolio] = await Promise.all([
+    const [funding, client, openingValue, closingPortfolio] = await Promise.all([
+      knownFunding ?? loadAccountFunding(this.prisma, [clientId], scope).then((m) => m.get(clientId)!),
       this.prisma.client.findUnique({ where: { id: clientId } }),
       this.openingValue(clientId, from, scope),
       this.history.getPortfolioAsOf(clientId, to).then((p) => scopePortfolio(p, scope)),
@@ -241,31 +246,25 @@ export class PerformanceBaselineService {
      *
      * XIRR is annualized by construction, so it is de-annualized back onto the
      * window to give the figure that is comparable to the benchmark's interim.
+     * The exponent runs from the day capital first arrived: the window's start
+     * for a book with an opening value, the first purchase for one funded
+     * mid-window (see capitalStartDate).
+     *
+     * `measureXirr` is the one place that decides whether the annual rate may be
+     * shown; the Clients list asks it the same question about the same account.
      */
     const periodDays = Math.max(
       1,
       Math.round((to.getTime() - from.getTime()) / 86_400_000),
     );
 
-    const solved = xirr(flows);
-    const annualized = solved.status === 'ok' ? solved.rate : null;
-
-    /**
-     * De-annualization mirrors PerformanceService exactly — same formula, same
-     * 365-day basis — so the two engines cannot report different numbers for the
-     * same window. The exponent runs from the day capital first arrived: the
-     * window's start for a book with an opening value, the first purchase for
-     * one funded mid-window (see capitalStartDate).
-     */
-    const capitalFrom = capitalStartDate(flows) ?? from;
-    const returnPct = annualized !== null ? periodMwrr(annualized, capitalFrom, to) : null;
-
-    /**
-     * Annualizing a short window extrapolates noise: a 2% move over 11 days is
-     * "+95% a year". The same 30-day floor PerformanceService applies, counted
-     * over the days capital was actually invested.
-     */
-    const annualizedReturnPct = wholeDays(capitalFrom, to) >= 30 ? annualized : null;
+    const measured = measureXirr(flows, to, {
+      openedOn: from,
+      fundedOn: funding.inception?.fundedOn,
+      integrity: funding.integrity,
+    });
+    const returnPct = measured.periodReturn;
+    const annualizedReturnPct = measured.annualized;
 
     const netFlows = flows
       .slice(1, -1)
@@ -286,7 +285,10 @@ export class PerformanceBaselineService {
       netFlows,
       returnPct,
       annualizedReturnPct,
-      returnReason: solved.status === 'no-solution' ? solved.reason : undefined,
+      xirrGap: measured.gap,
+      xirrNote: measured.note,
+      fundedOn: funding.inception?.fundedOn ?? null,
+      returnReason: measured.solverReason ?? (returnPct === null ? measured.note ?? undefined : undefined),
       simpleReturnPct,
       benchmark,
       alpha:

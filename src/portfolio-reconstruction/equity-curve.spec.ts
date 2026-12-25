@@ -68,17 +68,33 @@ describe('buildEquityCurve', () => {
     }
   });
 
-  it('starts a book funded mid-window at 100, the valuation before its first purchase', () => {
+  it('starts a book funded mid-window at 100 on the day its money arrived', () => {
     const points = buildEquityCurve({
       dates,
       values: [0, 0, 500, 520],
       flowsThrough: (i) => (i >= 2 ? [{ date: dates[2], amount: -500 }] : []),
       indexLevel,
       closing: { portfolio: 0.04, benchmark: 0.0606 },
+      fundedOn: dates[2],
     });
-    expect(points.map((p) => p.date)).toEqual(['2026-10-02', '2026-10-05', '2026-10-06']);
-    expect(points[0]).toEqual({ date: '2026-10-02', portfolio: 100, benchmark: 100 });
-    expect(points[1].portfolio).toBeCloseTo(100, 8);
+    expect(points.map((p) => p.date)).toEqual(['2026-10-05', '2026-10-06']);
+    expect(points[0]).toEqual({ date: '2026-10-05', portfolio: 100, benchmark: 100 });
+    expect(points[1].portfolio).toBeCloseTo(104, 8);
+  });
+
+  it('does not charge a large deposit with the loss of the day it landed on', () => {
+    // 100 in the book, 3,183 arrives on day two and the book slips 40.
+    const points = buildEquityCurve({
+      dates,
+      values: [100, 3243, 3240, 3230],
+      flowsThrough: (i) => (i >= 1 ? [{ date: dates[1], amount: -3183 }] : []),
+      indexLevel,
+      closing: { portfolio: -0.016, benchmark: 0.05 },
+    });
+    // 40 on 3,283 is a 1.2% loss. Read as money with no time at work, it was 40%.
+    expect(points[1].portfolio).toBeGreaterThan(98);
+    expect(points[1].portfolio).toBeLessThan(100);
+    expect(Math.abs(points[2].portfolio - points[1].portfolio)).toBeLessThan(0.5);
   });
 
   it('holds level while the book is fully sold out', () => {

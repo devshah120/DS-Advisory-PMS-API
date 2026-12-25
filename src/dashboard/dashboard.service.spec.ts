@@ -7,21 +7,24 @@ import { DashboardService } from './dashboard.service';
  * Holdings and Clients pages, and holdings were weighed against a smaller whole.
  */
 const HOLDINGS = [
-  { ticker: 'ANET', company: 'Arista Networks', clientId: 'a', quantity: 10, marketValue: 600 },
-  { ticker: 'NSC', company: 'Norfolk Southern', clientId: 'b', quantity: 5, marketValue: 300 },
+  { ticker: 'ANET', company: 'Arista Networks', clientId: 'a', quantity: 10, averageCost: 50, currentPrice: 60, marketValue: 600 },
+  { ticker: 'NSC', company: 'Norfolk Southern', clientId: 'b', quantity: 5, averageCost: 40, currentPrice: 60, marketValue: 300 },
   // Sold out: the row stays for its realized P&L, but it is not a position.
-  { ticker: 'GONE', company: 'Closed Co', clientId: 'b', quantity: 0, marketValue: 999 },
+  { ticker: 'GONE', company: 'Closed Co', clientId: 'b', quantity: 0, averageCost: 10, currentPrice: 99, marketValue: 999 },
 ];
 
 function dashboardWith(cash: number | null) {
   const prisma = {
     client: {
-      findMany: async () => [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }, { id: 'c', name: 'Cash only' }],
-      aggregate: async () => ({ _sum: { cashBalance: cash } }),
+      findMany: async () => [
+        { id: 'a', name: 'A', cashBalance: 0 },
+        { id: 'b', name: 'B', cashBalance: 0 },
+        { id: 'c', name: 'Cash only', cashBalance: cash ?? 0 },
+      ],
     },
     holding: { findMany: async () => HOLDINGS },
   };
-  // No live quotes: every position keeps its stored value.
+  // No live quotes: every position is valued at its last stored price.
   const market = {
     lookup: async () => {
       throw new Error('offline');
@@ -29,7 +32,7 @@ function dashboardWith(cash: number | null) {
     dayChange: async (): Promise<null> => null,
   };
   const house = { exposure: async () => ({ data: { sectors: [] as unknown[] } }) };
-  return new DashboardService(prisma as any, market as any, house as any);
+  return new DashboardService(prisma as any, market as any, house as any, {} as any);
 }
 
 describe('DashboardService AUM', () => {

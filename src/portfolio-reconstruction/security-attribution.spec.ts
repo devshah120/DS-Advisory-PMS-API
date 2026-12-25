@@ -125,6 +125,84 @@ describe('attributeSecurities', () => {
     expect(r.top.map((x) => x.symbol)).toEqual(['AAA']);
   });
 
+  it('bridges the Net Gain by source: unrealized, realized, income and fees', () => {
+    const a = account({
+      opening: [
+        { ticker: 'AAA', marketValue: 3000, costBasisTotal: 2500 },
+        { ticker: 'BBB', marketValue: 2000, costBasisTotal: 2100 },
+      ],
+      closing: [
+        { ticker: 'AAA', marketValue: 3700, costBasisTotal: 3000 },
+        { ticker: 'BBB', marketValue: 950, costBasisTotal: 1050 },
+      ],
+      openingHoldingsValue: 5000,
+      closingHoldingsValue: 4650,
+      ledger: [
+        { ticker: 'AAA', type: 'BUY', amount: 500, date: day('2026-10-10') },
+        // Half of BBB: 1,050 of cost sold for 900.
+        { ticker: 'BBB', type: 'SELL', amount: 900, date: day('2026-10-15') },
+        { ticker: 'AAA', type: 'DIVIDEND', amount: 40, date: day('2026-10-25') },
+        { ticker: null, type: 'FEES', amount: 25, date: day('2026-10-28') },
+      ],
+    });
+    const { bridge, portfolioGain } = attributeSecurities({ from: FROM, to: TO, now: NOW, accounts: [a] });
+
+    expect(bridge!.unrealizedChange).toBeCloseTo(200, 8); // (700 − 500) + (−100 − −100)
+    expect(bridge!.realized).toBeCloseTo(-150, 8);
+    expect(bridge!.income).toBeCloseTo(40, 8);
+    expect(bridge!.fees).toBeCloseTo(25, 8);
+    expect(bridge!.adjustments).toBeCloseTo(0, 8);
+    expect(bridge!.netGain).toBe(portfolioGain);
+    const { unrealizedChange, realized, income, fees, adjustments } = bridge!;
+    expect(unrealizedChange + realized + income - fees + adjustments).toBeCloseTo(portfolioGain, 8);
+  });
+
+  it('reads a demerged parent and its new company together, so only the sale is realized', () => {
+    const { bridge } = attributeSecurities({
+      from: FROM,
+      to: TO,
+      now: NOW,
+      accounts: [
+        account({
+          opening: [{ ticker: 'PAR', marketValue: 1000, costBasisTotal: 800 }],
+          // 300 of cost moved to NEW; half the parent (250 of cost) then sold for 400.
+          closing: [
+            { ticker: 'PAR', marketValue: 390, costBasisTotal: 250 },
+            { ticker: 'NEW', marketValue: 320, costBasisTotal: 300 },
+          ],
+          openingHoldingsValue: 1000,
+          closingHoldingsValue: 710,
+          ledger: [
+            { ticker: 'PAR', type: 'DEMERGER_COST_ADJUSTMENT', amount: 0, date: day('2026-10-08') },
+            { ticker: 'NEW', type: 'DEMERGER_ALLOTMENT', amount: 0, date: day('2026-10-08') },
+            { ticker: 'PAR', type: 'SELL', amount: 400, date: day('2026-10-20') },
+          ],
+        }),
+      ],
+    });
+    expect(bridge!.realized).toBeCloseTo(150, 8);
+    expect(bridge!.adjustments).toBeCloseTo(0, 8);
+  });
+
+  it('calls a cost restated between valuations an adjustment, not a realized gain', () => {
+    const { bridge } = attributeSecurities({
+      from: FROM,
+      to: TO,
+      now: NOW,
+      accounts: [
+        account({
+          opening: [{ ticker: 'AAA', marketValue: 1000, costBasisTotal: 900 }],
+          closing: [{ ticker: 'AAA', marketValue: 1100, costBasisTotal: 950 }],
+          openingHoldingsValue: 1000,
+          closingHoldingsValue: 1100,
+        }),
+      ],
+    });
+    expect(bridge!.realized).toBe(0);
+    expect(bridge!.unrealizedChange).toBeCloseTo(50, 8);
+    expect(bridge!.adjustments).toBeCloseTo(50, 8);
+  });
+
   it('merges a symbol across household members and books a late entrant as capital, not gain', () => {
     const veteran = account({
       opening: [{ ticker: 'AAA', marketValue: 1000 }],

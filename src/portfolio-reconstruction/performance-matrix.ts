@@ -1,3 +1,4 @@
+import { INCEPTION_DATE } from '../analytics/calculators/flows';
 import { Market, MARKETS } from '../common/market-scope';
 import { ResolvedPeriod, resolvePeriod } from './periods';
 
@@ -15,9 +16,15 @@ import { ResolvedPeriod, resolvePeriod } from './periods';
  *    the column is reported as unavailable and the sheet prints "—".
  *  - ANCHORED (FYTD, since inception) are resolved by `resolvePeriod`, exactly
  *    as the period selector resolves them, so the matrix and the headline can
- *    never disagree about where FYTD opens. FYTD keeps the period selector's
- *    clamp-and-disclose rule: it opens on inception and carries
+ *    never disagree about where FYTD opens. For an account open since the
+ *    house's 30-June baseline, FYTD keeps the period selector's
+ *    clamp-and-disclose rule: it opens on the baseline and carries
  *    `clampedToInception`, which the sheet marks.
+ *
+ * An account funded AFTER the baseline gets no figure for any horizon that
+ * opens before its money arrived, FYTD included. Clamping them all to the
+ * funding date printed one number under 1M, 3M, 6M, YTD and Since Inception,
+ * which reads as five measurements and is one.
  */
 
 export type MatrixHorizon = '1M' | '3M' | '6M' | 'FYTD' | '1Y' | '3Y' | 'SI';
@@ -59,36 +66,51 @@ export function monthsBefore(date: Date, months: number): Date {
 
 /**
  * The matrix's windows as of `asOf`, on `market`'s calendar, floored at the
- * mandate's own inception (the later of the house 30-June baseline and
+ * account's own inception (the later of the house 30-June baseline and
  * `clientInception`, the same floor every period window obeys).
+ *
+ * `fundedOn` is the day the money arrived, for the reason a blank gives.
  */
 export function matrixWindows(
   asOf: Date,
   market: Market,
   clientInception?: Date,
+  fundedOn?: Date,
 ): MatrixWindow[] {
   const day = utcDay(asOf);
   const opts = { asOf: day, market, clientInception };
 
   const inception = resolvePeriod('INCEPTION', opts);
   const floor = inception.from;
+  // Open since the house baseline: the opening valuation is a funded one, so a
+  // window may start on it. Funded later: the floor is the empty close before
+  // the first purchase, so a window has to start after it.
+  const fundedLater = floor > INCEPTION_DATE;
+  const start = fundedLater && fundedOn ? fundedOn : floor;
+  const notFunded = (label: string, from: Date) =>
+    `Not funded at the start of this period: ${label} opens ${fmt(from)}, the account was funded ${fmt(start)}.`;
 
   const windows = new Map<MatrixHorizon, MatrixWindow>();
   windows.set('SI', { key: 'SI', label: 'Since Inception', resolved: inception });
-  windows.set('FYTD', {
-    key: 'FYTD',
-    label: MARKETS[market].fiscalYear.labelPrefix === 'FY' ? 'FYTD' : 'YTD',
-    resolved: resolvePeriod('FYTD', opts),
-  });
+  const ytdLabel = MARKETS[market].fiscalYear.labelPrefix === 'FY' ? 'FYTD' : 'YTD';
+  const ytd = resolvePeriod('FYTD', opts);
+  windows.set(
+    'FYTD',
+    fundedLater && ytd.from <= floor
+      ? { key: 'FYTD', label: ytdLabel, resolved: null, reason: notFunded(ytdLabel, ytd.nominalFrom ?? ytd.from) }
+      : { key: 'FYTD', label: ytdLabel, resolved: ytd },
+  );
 
   for (const [key, months] of TRAILING) {
     const from = monthsBefore(day, months);
-    if (from < floor) {
+    if (from < floor || (fundedLater && from <= floor)) {
       windows.set(key, {
         key,
         label: key,
         resolved: null,
-        reason: `Inception (${fmt(floor)}) is after the ${key} start (${fmt(from)}).`,
+        reason: fundedLater
+          ? notFunded(key, from)
+          : `Inception (${fmt(floor)}) is after the ${key} start (${fmt(from)}).`,
       });
       continue;
     }
